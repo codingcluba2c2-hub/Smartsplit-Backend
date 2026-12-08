@@ -1,0 +1,326 @@
+const fs = require('fs');
+const path = require('path');
+const QRCode = require('qrcode');
+const pino = require('pino');
+
+const AUTH_DIR = path.resolve(__dirname, '../../.baileys_auth');
+const isServerlessRuntime = () => Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+
+// Singleton state across module imports
+if (!global.__smartsplitBaileysState) {
+  global.__smartsplitBaileysState = {
+    sock: null,
+    status: 'disconnected', // 'disconnected' | 'connecting' | 'qr_ready' | 'connected' | 'error'
+    qrDataUrl: null,
+    connectedUser: null,
+    lastError: null,
+    connectPromise: null,
+    reconnectTimer: null,
+    manualDisconnect: false
+  };
+}
+
+const state = global.__smartsplitBaileysState;
+
+const hasSavedCredentials = () => {
+  try {
+    return fs.existsSync(path.join(AUTH_DIR, 'creds.json'));
+  } catch {
+    return false;
+  }
+};
+
+const clearAuthFolder = () => {
+  try {
+    if (fs.existsSync(AUTH_DIR)) {
+      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+    }
+  } catch (err) {
+    console.error('Failed to clear Baileys auth directory:', err.message);
+  }
+};
+
+const extractPhoneFromJid = (jid = '') => {
+  const userPart = String(jid).split('@')[0] || '';
+  const cleanDigits = userPart.split(':')[0].replace(/\D/g, '');
+  return cleanDigits ? `+${cleanDigits}` : '';
+};
+
+const getBaileysStatus = () => {
+  // Auto-resume saved session on local/persistent server
+  if (
+    !isServerlessRuntime() &&
+    !state.manualDisconnect &&
+    state.status === 'disconnected' &&
+    !state.connectPromise &&
+    hasSavedCredentials()
+  ) {
+    connectBaileys({ waitForQrMs: 0 }).catch(() => {});
+  }
+
+  return {
+    status: state.status,
+    connected: state.status === 'connected',
+    qrDataUrl: state.status === 'qr_ready' ? state.qrDataUrl : null,
+    connectedUser: state.connectedUser,
+    lastError: state.lastError,
+    hasSavedSession: hasSavedCredentials(),
+    isServerless: isServerlessRuntime()
+  };
+};
+
+const waitForQrOrOpen = (timeoutMs) => {
+  if (timeoutMs <= 0) return Promise.resolve(getBaileysStatus());
+  if (state.status === 'qr_ready' || state.status === 'connected') {
+    return Promise.resolve(getBaileysStatus());
+  }
+
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    const interval = setInterval(() => {
+      if (
+        state.status === 'qr_ready' ||
+        state.status === 'connected' ||
+        state.status === 'error' ||
+        Date.now() - startedAt >= timeoutMs
+      ) {
+        clearInterval(interval);
+        resolve(getBaileysStatus());
+      }
+    }, 200);
+  });
+};
+
+const connectBaileys = async ({ waitForQrMs = 6000 } = {}) => {
+  if (isServerlessRuntime()) {
+    const err = new Error(
+      'Linked-Device WhatsApp (Baileys) requires a persistent Node.js server and cannot run inside Vercel serverless functions.'
+    );
+    err.statusCode = 501;
+    err.code = 'BAILEYS_UNSUPPORTED_SERVERLESS';
+    throw err;
+  }
+
+  if (state.status === 'connected' && state.sock) {
+    return getBaileysStatus();
+  }
+
+  if (state.connectPromise) {
+    await state.connectPromise;
+    return waitForQrOrOpen(waitForQrMs);
+  }
+
+  state.manualDisconnect = false;
+  state.lastError = null;
+  state.status = 'connecting';
+
+  if (state.reconnectTimer) {
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
+
+  state.connectPromise = (async () => {
+    try {
+      const baileys = await import('@whiskeysockets/baileys');
+      const makeWASocket = baileys.makeWASocket || baileys.default;
+      const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers } = baileys;
+
+      fs.mkdirSync(AUTH_DIR, { recursive: true });
+      const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+
+      let version;
+      try {
+        const latest = await fetchLatestBaileysVersion();
+        version = latest?.version;
+      } catch {
+        version = undefined;
+      }
+
+      // Close previous socket cleanly if any
+      if (state.sock) {
+        try {
+          state.sock.ev.removeAllListeners();
+          state.sock.ws?.close?.();
+        } catch {
+          // ignore cleanup errors
+        }
+        state.sock = null;
+      }
+
+      const sock = makeWASocket({
+        ...(version ? { version } : {}),
+        auth: authState,
+        logger: pino({ level: 'silent' }),
+        browser: Browsers.ubuntu('SmartSplit'),
+        printQRInTerminal: false,
+        syncFullHistory: false,
+        markOnlineOnConnect: false
+      });
+
+      state.sock = sock;
+
+      sock.ev.on('creds.update', saveCreds);
+
+      sock.ev.on('connection.update', async (update) => {
+        const { connection, lastDisconnect, qr } = update;
+
+        if (qr) {
+          try {
+            state.qrDataUrl = await QRCode.toDataURL(qr, {
+              width: 280,
+              margin: 2,
+              color: { dark: '#0f172a', light: '#ffffff' }
+            });
+            state.status = 'qr_ready';
+            state.lastError = null;
+          } catch (qrErr) {
+            state.lastError = qrErr.message;
+          }
+        }
+
+        if (connection === 'open') {
+          state.status = 'connected';
+          state.qrDataUrl = null;
+          state.lastError = null;
+          state.connectedUser = sock.user
+            ? {
+                id: sock.user.id,
+                name: sock.user.name || 'Linked WhatsApp',
+                phone: extractPhoneFromJid(sock.user.id)
+              }
+            : { id: '', name: 'Linked WhatsApp', phone: '' };
+          console.log(`[Baileys] Connected as ${state.connectedUser.phone || state.connectedUser.id}`);
+        }
+
+        if (connection === 'close') {
+          const statusCode = lastDisconnect?.error?.output?.statusCode;
+          const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+
+          state.sock = null;
+          state.connectedUser = null;
+          state.qrDataUrl = null;
+
+          if (state.manualDisconnect) {
+            state.status = 'disconnected';
+            return;
+          }
+
+          if (loggedOut) {
+            clearAuthFolder();
+            state.status = 'disconnected';
+            state.lastError = 'WhatsApp device was logged out. Please scan QR code again.';
+            return;
+          }
+
+          // Reconnect automatically on transient socket close or 515 restartRequired
+          state.status = 'connecting';
+          const delayMs = statusCode === DisconnectReason.restartRequired ? 500 : 2500;
+          state.reconnectTimer = setTimeout(() => {
+            connectBaileys({ waitForQrMs: 0 }).catch((err) => {
+              state.status = 'error';
+              state.lastError = err.message;
+            });
+          }, delayMs);
+        }
+      });
+    } catch (err) {
+      state.status = 'error';
+      state.lastError = err.message || 'Failed to initialize WhatsApp Linked-Device bridge.';
+      throw err;
+    } finally {
+      state.connectPromise = null;
+    }
+  })();
+
+  await state.connectPromise;
+  return waitForQrOrOpen(waitForQrMs);
+};
+
+const disconnectBaileys = async () => {
+  state.manualDisconnect = true;
+  if (state.reconnectTimer) {
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
+
+  if (state.sock) {
+    try {
+      await state.sock.logout();
+    } catch {
+      try {
+        state.sock.ws?.close?.();
+      } catch {
+        // ignore
+      }
+    }
+    state.sock = null;
+  }
+
+  clearAuthFolder();
+  state.status = 'disconnected';
+  state.qrDataUrl = null;
+  state.connectedUser = null;
+  state.lastError = null;
+  return getBaileysStatus();
+};
+
+const sendImageViaBaileys = async ({ digits, buffer, mimeType = 'image/png', caption = '' }) => {
+  if (isServerlessRuntime()) {
+    const err = new Error(
+      'Linked-Device WhatsApp (Baileys) cannot run on Vercel serverless. Use Meta/Twilio or host Backend on a persistent server.'
+    );
+    err.statusCode = 501;
+    err.code = 'BAILEYS_UNSUPPORTED_SERVERLESS';
+    throw err;
+  }
+
+  // If credentials exist on disk but socket isn't open yet, attempt quick connect
+  if (state.status !== 'connected' && hasSavedCredentials()) {
+    await connectBaileys({ waitForQrMs: 5000 });
+  }
+
+  if (state.status !== 'connected' || !state.sock) {
+    const err = new Error('WhatsApp gateway is currently offline. Please ask a SmartSplit Administrator to link the WhatsApp device in Admin Panel.');
+    err.statusCode = 409;
+    err.code = 'BAILEYS_NOT_CONNECTED';
+    throw err;
+  }
+
+  let targetJid = `${digits}@s.whatsapp.net`;
+  try {
+    const lookup = await state.sock.onWhatsApp(digits);
+    if (Array.isArray(lookup) && lookup.length > 0) {
+      if (!lookup[0].exists) {
+        const err = new Error(`+${digits} is not registered on WhatsApp.`);
+        err.statusCode = 400;
+        err.code = 'NOT_ON_WHATSAPP';
+        throw err;
+      }
+      if (lookup[0].jid) {
+        targetJid = lookup[0].jid;
+      }
+    }
+  } catch (lookupErr) {
+    if (lookupErr.code === 'NOT_ON_WHATSAPP') throw lookupErr;
+    // If onWhatsApp lookup hiccups transiently, proceed with standard JID
+  }
+
+  const sentMsg = await state.sock.sendMessage(targetJid, {
+    image: buffer,
+    mimetype: mimeType,
+    ...(caption ? { caption: caption.slice(0, 2048) } : {})
+  });
+
+  return {
+    provider: 'baileys',
+    messageId: sentMsg?.key?.id || null,
+    jid: targetJid
+  };
+};
+
+module.exports = {
+  getBaileysStatus,
+  connectBaileys,
+  disconnectBaileys,
+  sendImageViaBaileys
+};

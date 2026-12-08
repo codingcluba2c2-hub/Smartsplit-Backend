@@ -12,6 +12,8 @@ const OTP = require('../models/OTP');
 const { calculateGroupSummary } = require('../services/balanceService');
 const { uploadToCloudinary } = require('../services/cloudinaryService');
 const { isUserOnline } = require('../services/socketService');
+const whatsappService = require('../services/whatsappService');
+const baileysService = require('../services/baileysWhatsAppService');
 
 /**
  * Batch-aggregates real platform activity metrics and last login telemetry for a list of user IDs.
@@ -1541,5 +1543,67 @@ exports.deleteNotification = async (req, res) => {
     res.json({ message: 'Notification deleted successfully' });
   } catch (error) {
     res.status(500).json({ message: 'Server error', error: error.message });
+  }
+};
+
+// Enterprise WhatsApp Gateway Management (Admin Only)
+exports.getWhatsAppGatewayStatus = async (req, res) => {
+  try {
+    const status = whatsappService.getWhatsAppGatewayStatus();
+    res.json({ success: true, ...status });
+  } catch (error) {
+    console.error('Error checking admin WhatsApp gateway status:', error);
+    res.status(500).json({ success: false, message: 'Failed to check WhatsApp gateway status' });
+  }
+};
+
+exports.connectWhatsAppGateway = async (req, res) => {
+  try {
+    const baileys = await baileysService.connectBaileys({ waitForQrMs: 7000 });
+    await AdminActivityLog.create({
+      adminId: req.user._id,
+      action: 'WHATSAPP_GATEWAY_CONNECT',
+      targetId: req.user._id,
+      targetModel: 'User',
+      details: {
+        status: baileys?.status,
+        connected: Boolean(baileys?.connected),
+        phone: baileys?.connectedUser?.phone || null
+      }
+    }).catch(() => {});
+
+    res.json({ success: true, baileys });
+  } catch (error) {
+    console.error('Error connecting admin WhatsApp gateway:', error);
+    res.status(error?.statusCode || 500).json({
+      success: false,
+      code: error?.code || 'WHATSAPP_CONNECT_FAILED',
+      message: error?.message || 'Failed to start WhatsApp QR session'
+    });
+  }
+};
+
+exports.disconnectWhatsAppGateway = async (req, res) => {
+  try {
+    const prev = baileysService.getBaileysStatus();
+    const baileys = await baileysService.disconnectBaileys();
+
+    await AdminActivityLog.create({
+      adminId: req.user._id,
+      action: 'WHATSAPP_GATEWAY_DISCONNECT',
+      targetId: req.user._id,
+      targetModel: 'User',
+      details: {
+        previousPhone: prev?.connectedUser?.phone || null
+      }
+    }).catch(() => {});
+
+    res.json({ success: true, baileys });
+  } catch (error) {
+    console.error('Error disconnecting admin WhatsApp gateway:', error);
+    res.status(error?.statusCode || 500).json({
+      success: false,
+      message: error?.message || 'Failed to unlink WhatsApp gateway'
+    });
   }
 };

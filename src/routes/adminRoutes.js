@@ -50,6 +50,11 @@ router.patch('/notifications/read-all', adminController.markAllNotificationsAsRe
 router.patch('/notifications/:id/read', adminController.markNotificationAsRead);
 router.delete('/notifications/:id', adminController.deleteNotification);
 
+// Enterprise WhatsApp Gateway Management
+router.get('/whatsapp/status', adminController.getWhatsAppGatewayStatus);
+router.post('/whatsapp/connect', adminController.connectWhatsAppGateway);
+router.post('/whatsapp/disconnect', adminController.disconnectWhatsAppGateway);
+
 // AI Studio Routes
 const conversationAdminRoutes = require('../../modules/ai/routes/conversationAdmin.routes');
 router.use('/ai/conversations', conversationAdminRoutes);
