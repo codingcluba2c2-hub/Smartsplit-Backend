@@ -1549,7 +1549,7 @@ exports.deleteNotification = async (req, res) => {
 // Enterprise WhatsApp Gateway Management (Admin Only)
 exports.getWhatsAppGatewayStatus = async (req, res) => {
   try {
-    const status = whatsappService.getWhatsAppGatewayStatus();
+    const status = await whatsappService.getWhatsAppGatewayStatus();
     res.json({ success: true, ...status });
   } catch (error) {
     console.error('Error checking admin WhatsApp gateway status:', error);
@@ -1585,7 +1585,7 @@ exports.connectWhatsAppGateway = async (req, res) => {
 
 exports.disconnectWhatsAppGateway = async (req, res) => {
   try {
-    const prev = baileysService.getBaileysStatus();
+    const prev = await baileysService.getBaileysStatus();
     const baileys = await baileysService.disconnectBaileys();
 
     await AdminActivityLog.create({

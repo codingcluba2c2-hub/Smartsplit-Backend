@@ -2,9 +2,68 @@ const fs = require('fs');
 const path = require('path');
 const QRCode = require('qrcode');
 const pino = require('pino');
+const { cleanEnvValue } = require('./cloudinaryService');
 
 const AUTH_DIR = path.resolve(__dirname, '../../.baileys_auth');
 const isServerlessRuntime = () => Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+
+const getRemoteBridgeConfig = () => {
+  const url = cleanEnvValue(process.env.WHATSAPP_BRIDGE_URL).replace(/\/+$/, '');
+  const secret = cleanEnvValue(process.env.WHATSAPP_BRIDGE_SECRET);
+  return {
+    enabled: Boolean(url),
+    url,
+    secret
+  };
+};
+
+const callRemoteBridge = async (endpoint, { method = 'GET', body = null, timeoutMs = 25000 } = {}) => {
+  const bridge = getRemoteBridgeConfig();
+  if (!bridge.enabled) {
+    throw new Error('Remote WhatsApp bridge URL is not configured.');
+  }
+  if (!bridge.secret) {
+    const err = new Error('WHATSAPP_BRIDGE_SECRET is missing in Backend environment variables.');
+    err.statusCode = 500;
+    err.code = 'BRIDGE_SECRET_MISSING';
+    throw err;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(`${bridge.url}${endpoint}`, {
+      method,
+      headers: {
+        'x-bridge-secret': bridge.secret,
+        ...(body ? { 'Content-Type': 'application/json' } : {})
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: controller.signal
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data?.message || `WhatsApp bridge responded with status ${res.status}`);
+      err.statusCode = res.status;
+      err.code = data?.code || 'REMOTE_BRIDGE_ERROR';
+      throw err;
+    }
+
+    return data;
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      const timeoutErr = new Error('WhatsApp bridge timed out (Render instance may be waking up). Please retry in a few seconds.');
+      timeoutErr.statusCode = 504;
+      timeoutErr.code = 'REMOTE_BRIDGE_TIMEOUT';
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+};
 
 // Singleton state across module imports
 if (!global.__smartsplitBaileysState) {
@@ -46,8 +105,7 @@ const extractPhoneFromJid = (jid = '') => {
   return cleanDigits ? `+${cleanDigits}` : '';
 };
 
-const getBaileysStatus = () => {
-  // Auto-resume saved session on local/persistent server
+const getLocalBaileysStatus = () => {
   if (
     !isServerlessRuntime() &&
     !state.manualDisconnect &&
@@ -65,14 +123,48 @@ const getBaileysStatus = () => {
     connectedUser: state.connectedUser,
     lastError: state.lastError,
     hasSavedSession: hasSavedCredentials(),
-    isServerless: isServerlessRuntime()
+    isServerless: isServerlessRuntime(),
+    isRemoteBridge: false
   };
 };
 
+const getBaileysStatus = async () => {
+  const bridge = getRemoteBridgeConfig();
+  if (bridge.enabled) {
+    try {
+      const remote = await callRemoteBridge('/status', { method: 'GET', timeoutMs: 20000 });
+      return {
+        status: remote.status || 'disconnected',
+        connected: Boolean(remote.connected),
+        qrDataUrl: remote.qrDataUrl || null,
+        connectedUser: remote.connectedUser || null,
+        lastError: remote.lastError || null,
+        hasSavedSession: Boolean(remote.hasSavedSession),
+        storageMode: remote.storageMode || 'remote',
+        isServerless: false,
+        isRemoteBridge: true
+      };
+    } catch (err) {
+      return {
+        status: 'error',
+        connected: false,
+        qrDataUrl: null,
+        connectedUser: null,
+        lastError: err.message || 'Could not reach remote WhatsApp bridge.',
+        hasSavedSession: false,
+        isServerless: false,
+        isRemoteBridge: true
+      };
+    }
+  }
+
+  return getLocalBaileysStatus();
+};
+
 const waitForQrOrOpen = (timeoutMs) => {
-  if (timeoutMs <= 0) return Promise.resolve(getBaileysStatus());
+  if (timeoutMs <= 0) return Promise.resolve(getLocalBaileysStatus());
   if (state.status === 'qr_ready' || state.status === 'connected') {
-    return Promise.resolve(getBaileysStatus());
+    return Promise.resolve(getLocalBaileysStatus());
   }
 
   return new Promise((resolve) => {
@@ -85,13 +177,28 @@ const waitForQrOrOpen = (timeoutMs) => {
         Date.now() - startedAt >= timeoutMs
       ) {
         clearInterval(interval);
-        resolve(getBaileysStatus());
+        resolve(getLocalBaileysStatus());
       }
     }, 200);
   });
 };
 
 const connectBaileys = async ({ waitForQrMs = 6000 } = {}) => {
+  const bridge = getRemoteBridgeConfig();
+  if (bridge.enabled) {
+    const remote = await callRemoteBridge('/connect', { method: 'POST', timeoutMs: 30000 });
+    return {
+      status: remote.status || 'connecting',
+      connected: Boolean(remote.connected),
+      qrDataUrl: remote.qrDataUrl || null,
+      connectedUser: remote.connectedUser || null,
+      lastError: remote.lastError || null,
+      hasSavedSession: Boolean(remote.hasSavedSession),
+      isServerless: false,
+      isRemoteBridge: true
+    };
+  }
+
   if (isServerlessRuntime()) {
     const err = new Error(
       'Linked-Device WhatsApp (Baileys) requires a persistent Node.js server and cannot run inside Vercel serverless functions.'
@@ -237,6 +344,20 @@ const connectBaileys = async ({ waitForQrMs = 6000 } = {}) => {
 };
 
 const disconnectBaileys = async () => {
+  const bridge = getRemoteBridgeConfig();
+  if (bridge.enabled) {
+    const remote = await callRemoteBridge('/disconnect', { method: 'POST', timeoutMs: 25000 });
+    return {
+      status: remote.status || 'disconnected',
+      connected: Boolean(remote.connected),
+      qrDataUrl: null,
+      connectedUser: null,
+      lastError: null,
+      isServerless: false,
+      isRemoteBridge: true
+    };
+  }
+
   state.manualDisconnect = true;
   if (state.reconnectTimer) {
     clearTimeout(state.reconnectTimer);
@@ -261,10 +382,30 @@ const disconnectBaileys = async () => {
   state.qrDataUrl = null;
   state.connectedUser = null;
   state.lastError = null;
-  return getBaileysStatus();
+  return getLocalBaileysStatus();
 };
 
 const sendImageViaBaileys = async ({ digits, buffer, mimeType = 'image/png', caption = '' }) => {
+  const bridge = getRemoteBridgeConfig();
+  if (bridge.enabled) {
+    const dataUri = `data:${mimeType};base64,${buffer.toString('base64')}`;
+    const remote = await callRemoteBridge('/send-image', {
+      method: 'POST',
+      timeoutMs: 30000,
+      body: {
+        digits,
+        imageBase64: dataUri,
+        mimeType,
+        caption
+      }
+    });
+    return {
+      provider: 'baileys',
+      messageId: remote.messageId || null,
+      jid: remote.jid || `${digits}@s.whatsapp.net`
+    };
+  }
+
   if (isServerlessRuntime()) {
     const err = new Error(
       'Linked-Device WhatsApp (Baileys) cannot run on Vercel serverless. Use Meta/Twilio or host Backend on a persistent server.'

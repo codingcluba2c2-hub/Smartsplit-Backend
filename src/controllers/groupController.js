@@ -576,7 +576,7 @@ const buildOfficialWhatsAppCaption = ({ senderName, groupId, groupName, reportId
 
 exports.getWhatsAppStatus = async (req, res) => {
   try {
-    const status = whatsappService.getWhatsAppGatewayStatus();
+    const status = await whatsappService.getWhatsAppGatewayStatus();
     const isConnected =
       status.provider === 'baileys'
         ? Boolean(status.baileys?.connected)

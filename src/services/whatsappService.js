@@ -114,7 +114,7 @@ const parseImageBase64 = (imageBase64) => {
 /**
  * Inspect configured WhatsApp Business gateway credentials without exposing secrets.
  */
-const getWhatsAppGatewayStatus = () => {
+const getWhatsAppGatewayStatus = async () => {
   const explicitProvider = cleanEnvValue(process.env.WHATSAPP_PROVIDER).toLowerCase();
 
   const metaToken = cleanEnvValue(process.env.WHATSAPP_ACCESS_TOKEN);
@@ -127,8 +127,8 @@ const getWhatsAppGatewayStatus = () => {
   const twilioFrom = cleanEnvValue(process.env.TWILIO_WHATSAPP_FROM);
   const twilioConfigured = Boolean(twilioSid && twilioToken && twilioFrom);
 
-  const baileysStatus = baileysService.getBaileysStatus();
-  const baileysSupported = !baileysStatus.isServerless;
+  const baileysStatus = await baileysService.getBaileysStatus();
+  const baileysSupported = Boolean(!baileysStatus.isServerless || baileysStatus.isRemoteBridge);
 
   let activeProvider = null;
   if (explicitProvider === 'baileys') {
@@ -394,7 +394,7 @@ const sendReportImage = async ({
 }) => {
   const normalized = normalizePhoneNumber(phoneNumber, countryCode);
   const parsedImage = parseImageBase64(imageBase64);
-  const status = getWhatsAppGatewayStatus();
+  const status = await getWhatsAppGatewayStatus();
 
   if (!status.configured) {
     throw new WhatsAppServiceError(
