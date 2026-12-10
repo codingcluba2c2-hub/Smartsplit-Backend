@@ -673,7 +673,7 @@ exports.getGroupById = async (req, res) => {
 
     const group = await Group.findById(id)
       .populate('createdBy', 'name email avatar')
-      .populate('members.user', 'name email avatar');
+      .populate('members.user', 'name email avatar upiId mobile mobileNumber createdAt');
 
     if (!group) {
       console.log('Group not found for ID:', id);
@@ -682,12 +682,15 @@ exports.getGroupById = async (req, res) => {
 
     const expenses = await Expense.find({ groupId: id })
       .populate('paidBy', 'name email avatar')
+      .populate('addedBy', 'name email avatar')
+      .populate('participants', 'name email avatar')
       .populate('splitDetails.user', 'name email avatar')
-      .sort({ date: -1 });
+      .sort({ date: -1, createdAt: -1 });
 
     const settlements = await Settlement.find({ groupId: id })
       .populate('payerId', 'name email avatar')
       .populate('receiverId', 'name email avatar')
+      .populate('addedBy', 'name email avatar')
       .sort({ createdAt: -1 });
 
     const summary = calculateGroupSummary(expenses, settlements, group);
@@ -696,6 +699,219 @@ exports.getGroupById = async (req, res) => {
   } catch (error) {
     console.error('Error in getGroupById:', error);
     res.status(500).json({ message: 'Server error', error: error.message });
+  }
+};
+
+exports.updateGroup = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, description, category, isArchived } = req.body || {};
+
+    const group = await Group.findById(id);
+    if (!group) {
+      return res.status(404).json({ message: 'Group not found' });
+    }
+
+    const changes = {};
+    if (name !== undefined && String(name).trim() && String(name).trim() !== group.name) {
+      changes.name = { old: group.name, new: String(name).trim() };
+      group.name = String(name).trim();
+    }
+    if (description !== undefined && String(description) !== (group.description || '')) {
+      changes.description = { old: group.description, new: String(description) };
+      group.description = String(description);
+    }
+    if (category !== undefined && String(category) !== (group.category || '')) {
+      changes.category = { old: group.category, new: String(category) };
+      group.category = String(category);
+    }
+    if (isArchived !== undefined && Boolean(isArchived) !== Boolean(group.isArchived)) {
+      changes.isArchived = { old: Boolean(group.isArchived), new: Boolean(isArchived) };
+      group.isArchived = Boolean(isArchived);
+    }
+
+    await group.save();
+
+    if (Object.keys(changes).length > 0) {
+      await AdminActivityLog.create({
+        adminId: req.user._id,
+        action: 'UPDATE_GROUP',
+        targetId: group._id,
+        targetModel: 'Group',
+        details: { name: group.name, changes }
+      }).catch(() => {});
+    }
+
+    const populated = await Group.findById(id)
+      .populate('createdBy', 'name email avatar')
+      .populate('members.user', 'name email avatar upiId mobile mobileNumber createdAt');
+
+    res.json({ message: 'Group updated successfully', group: populated });
+  } catch (error) {
+    console.error('Error in admin updateGroup:', error);
+    res.status(500).json({ message: 'Server error', error: error.message });
+  }
+};
+
+exports.addGroupMember = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { email, userId, role = 'member' } = req.body || {};
+
+    const group = await Group.findById(id);
+    if (!group) {
+      return res.status(404).json({ message: 'Group not found' });
+    }
+
+    const targetUser = userId
+      ? await User.findById(userId)
+      : email
+      ? await User.findOne({ email: String(email).trim().toLowerCase() })
+      : null;
+
+    if (!targetUser) {
+      return res.status(404).json({ message: 'User not found with the provided email or ID' });
+    }
+
+    const alreadyMember = group.members.some(
+      (m) => (m.user?._id || m.user || '').toString() === targetUser._id.toString()
+    );
+    if (alreadyMember) {
+      return res.status(400).json({ message: 'User is already a member of this group' });
+    }
+
+    const memberRole = role === 'admin' ? 'admin' : 'member';
+    group.members.push({ user: targetUser._id, role: memberRole, joinedAt: new Date() });
+    await group.save();
+
+    await AdminActivityLog.create({
+      adminId: req.user._id,
+      action: 'ADD_GROUP_MEMBER',
+      targetId: group._id,
+      targetModel: 'Group',
+      details: { groupName: group.name, addedUser: targetUser.name, email: targetUser.email, role: memberRole }
+    }).catch(() => {});
+
+    const populated = await Group.findById(id)
+      .populate('createdBy', 'name email avatar')
+      .populate('members.user', 'name email avatar upiId mobile mobileNumber createdAt');
+
+    res.json({ message: `${targetUser.name} added to group`, members: populated.members });
+  } catch (error) {
+    console.error('Error in admin addGroupMember:', error);
+    res.status(500).json({ message: 'Server error', error: error.message });
+  }
+};
+
+exports.removeGroupMember = async (req, res) => {
+  try {
+    const { id, userId } = req.params;
+    const group = await Group.findById(id).populate('members.user', 'name email');
+    if (!group) {
+      return res.status(404).json({ message: 'Group not found' });
+    }
+
+    const target = group.members.find(
+      (m) => (m.user?._id || m.user || '').toString() === userId.toString()
+    );
+    if (!target) {
+      return res.status(404).json({ message: 'Member not found in this group' });
+    }
+
+    group.members = group.members.filter(
+      (m) => (m.user?._id || m.user || '').toString() !== userId.toString()
+    );
+    await group.save();
+
+    await AdminActivityLog.create({
+      adminId: req.user._id,
+      action: 'REMOVE_GROUP_MEMBER',
+      targetId: group._id,
+      targetModel: 'Group',
+      details: { groupName: group.name, removedUser: target.user?.name || userId }
+    }).catch(() => {});
+
+    res.json({ message: 'Member removed from group' });
+  } catch (error) {
+    console.error('Error in admin removeGroupMember:', error);
+    res.status(500).json({ message: 'Server error', error: error.message });
+  }
+};
+
+exports.addGroupExpense = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const {
+      description,
+      amount,
+      splitType = 'equal',
+      splitDetails = [],
+      participants = [],
+      category = 'General',
+      paidBy,
+      receipt = '',
+      paymentMethod = 'UPI',
+      date
+    } = req.body || {};
+
+    const group = await Group.findById(id);
+    if (!group) {
+      return res.status(404).json({ message: 'Group not found' });
+    }
+
+    const parsedAmount = Number(amount);
+    if (!description || !String(description).trim()) {
+      return res.status(400).json({ message: 'Expense description is required' });
+    }
+    if (!parsedAmount || parsedAmount <= 0) {
+      return res.status(400).json({ message: 'Amount must be greater than zero' });
+    }
+
+    const memberIds = new Set(group.members.map((m) => (m.user?._id || m.user || '').toString()));
+    const participantIds = [...new Set((participants.length > 0 ? participants : splitDetails.map((s) => s.user)).map(String).filter(Boolean))];
+    if (participantIds.length === 0 || !participantIds.every((pid) => memberIds.has(pid))) {
+      return res.status(400).json({ message: 'Valid group member participants are required' });
+    }
+
+    if (!paidBy || !memberIds.has(String(paidBy))) {
+      return res.status(400).json({ message: 'Paid By must be a valid member of this group' });
+    }
+
+    let receiptURL = '';
+    if (receipt && receipt.startsWith('data:')) {
+      receiptURL = await uploadToCloudinary(receipt, 'smartsplit_receipts');
+    } else if (receipt) {
+      receiptURL = receipt;
+    }
+
+    const expenseDate = date ? new Date(date) : new Date();
+    const expense = await Expense.create({
+      groupId: id,
+      description: String(description).trim(),
+      amount: parsedAmount,
+      paidBy,
+      addedBy: req.user._id,
+      participants: participantIds,
+      splitType,
+      splitDetails,
+      category: category || 'General',
+      receipt: receiptURL,
+      paymentMethod: paymentMethod === 'CASH' ? 'CASH' : 'UPI',
+      date: Number.isNaN(expenseDate.getTime()) ? new Date() : expenseDate
+    });
+
+    await AdminActivityLog.create({
+      adminId: req.user._id,
+      action: 'ADMIN_ADD_EXPENSE',
+      targetId: expense._id,
+      targetModel: 'Expense',
+      details: { groupId: id, groupName: group.name, description: expense.description, amount: parsedAmount }
+    }).catch(() => {});
+
+    res.status(201).json(expense);
+  } catch (error) {
+    console.error('Error in admin addGroupExpense:', error);
+    res.status(500).json({ message: error.message || 'Server error' });
   }
 };
 

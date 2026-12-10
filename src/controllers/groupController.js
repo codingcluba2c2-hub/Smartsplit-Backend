@@ -90,7 +90,7 @@ exports.getGroupById = async (req, res) => {
 
     const [expenses, settlements] = await Promise.all([
       Expense.find({ groupId: group._id })
-        .sort({ createdAt: -1 })
+        .sort({ date: -1, createdAt: -1 })
         .populate([
           { path: 'paidBy', select: 'name avatar upiId' },
           { path: 'addedBy', select: 'name avatar upiId' },
@@ -368,8 +368,8 @@ exports.getGroupPayments = async (req, res) => {
       filter.description = { $regex: search, $options: 'i' };
     }
 
-    let sortOptions = { createdAt: -1 }; // default Newest
-    if (sort === 'oldest') sortOptions = { createdAt: 1 };
+    let sortOptions = { date: -1, createdAt: -1 }; // default Newest
+    if (sort === 'oldest') sortOptions = { date: 1, createdAt: 1 };
     else if (sort === 'highest') sortOptions = { amount: -1 };
     else if (sort === 'lowest') sortOptions = { amount: 1 };
 
@@ -383,7 +383,7 @@ exports.getGroupPayments = async (req, res) => {
         .skip(skip)
         .limit(parseInt(limit)),
       Expense.countDocuments(filter),
-      Expense.find(filter).select('amount createdAt')
+      Expense.find(filter).select('amount date createdAt')
     ]);
 
     // Calculate Summary
@@ -402,7 +402,7 @@ exports.getGroupPayments = async (req, res) => {
       summary.averageExpense = summary.totalPaid / total;
       summary.largestExpense = Math.max(...allFilteredPayments.map(exp => exp.amount));
       
-      const sortedByDate = [...allFilteredPayments].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+      const sortedByDate = [...allFilteredPayments].sort((a, b) => new Date(b.date || b.createdAt) - new Date(a.date || a.createdAt));
       summary.recentExpense = sortedByDate[0];
     }
 
@@ -445,11 +445,11 @@ exports.sendGroupReportEmail = async (req, res) => {
       return res.status(404).json({ message: 'Group not found' });
     }
 
-    // Verify requesting user is a member of the group
+    // Verify requesting user is a member of the group or system admin
     const isMember = group.members.some(
       (m) => (m.user?._id || m.user || '').toString() === req.user._id.toString()
     );
-    if (!isMember) {
+    if (!isMember && req.user.role !== 'admin') {
       return res.status(403).json({ message: 'Access denied: not a group member' });
     }
 
@@ -612,7 +612,7 @@ exports.sendGroupReportWhatsApp = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Group not found' });
     }
 
-    if (!ensureGroupMember(group, req.user._id.toString())) {
+    if (!ensureGroupMember(group, req.user._id.toString()) && req.user.role !== 'admin') {
       return res.status(403).json({ success: false, message: 'Access denied: not a group member' });
     }
 

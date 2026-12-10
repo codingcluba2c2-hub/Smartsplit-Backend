@@ -129,7 +129,7 @@ exports.getGroupExpenses = async (req, res) => {
         { path: 'participants', select: 'name avatar' },
         { path: 'splitDetails.user', select: 'name avatar' }
       ])
-      .sort({ createdAt: -1 });
+      .sort({ date: -1, createdAt: -1 });
     res.json(expenses);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -170,7 +170,8 @@ exports.deleteExpense = async (req, res) => {
     const group = await Group.findById(expense.groupId);
     const requester = group.members.find((member) => getMemberId(member) === req.user._id.toString());
 
-    if (expense.paidBy.toString() !== req.user._id.toString() && (!requester || requester.role !== 'admin')) {
+    const isSystemAdmin = req.user.role === 'admin';
+    if (expense.paidBy.toString() !== req.user._id.toString() && !isSystemAdmin && (!requester || requester.role !== 'admin')) {
       return res.status(403).json({ message: 'Not authorized to delete this expense' });
     }
 
@@ -283,17 +284,54 @@ exports.updateExpense = async (req, res) => {
       expense.amount = parsedAmount;
     }
 
-    // Date change
-    if (date !== undefined) {
-      const oldTime = new Date(expense.date).getTime();
-      const newTime = new Date(date).getTime();
-      if (oldTime !== newTime) {
-        changes.push({
-          field: 'date',
-          oldValue: expense.date.toISOString().split('T')[0],
-          newValue: new Date(date).toISOString().split('T')[0]
-        });
-        expense.date = new Date(date);
+    // Date & Time change (minute-level comparison + separate date/time audit diffs)
+    if (date !== undefined && date !== null && String(date).trim() !== '') {
+      const parsedNewDate = new Date(date);
+      if (Number.isNaN(parsedNewDate.getTime())) {
+        return res.status(400).json({ message: 'Invalid expense date or time' });
+      }
+
+      const oldDateObj = new Date(expense.date || expense.createdAt);
+      const oldMinute = Math.floor(oldDateObj.getTime() / 60000);
+      const newMinute = Math.floor(parsedNewDate.getTime() / 60000);
+
+      if (oldMinute !== newMinute) {
+        const formatAuditDate = (d) =>
+          d.toLocaleDateString('en-IN', {
+            day: '2-digit',
+            month: 'short',
+            year: 'numeric',
+            timeZone: 'Asia/Kolkata'
+          });
+        const formatAuditTime = (d) =>
+          d.toLocaleTimeString('en-IN', {
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: true,
+            timeZone: 'Asia/Kolkata'
+          });
+
+        const oldDateLabel = formatAuditDate(oldDateObj);
+        const newDateLabel = formatAuditDate(parsedNewDate);
+        const oldTimeLabel = formatAuditTime(oldDateObj);
+        const newTimeLabel = formatAuditTime(parsedNewDate);
+
+        if (oldDateLabel !== newDateLabel) {
+          changes.push({
+            field: 'date',
+            oldValue: oldDateLabel,
+            newValue: newDateLabel
+          });
+        }
+        if (oldTimeLabel !== newTimeLabel) {
+          changes.push({
+            field: 'time',
+            oldValue: oldTimeLabel,
+            newValue: newTimeLabel
+          });
+        }
+
+        expense.date = parsedNewDate;
       }
     }
 
@@ -441,7 +479,7 @@ exports.getExpenseEditHistory = async (req, res) => {
     const group = await Group.findById(expense.groupId);
     if (!group) return res.status(404).json({ message: 'Group not found' });
 
-    if (!isGroupMember(group, req.user._id)) {
+    if (!isGroupMember(group, req.user._id) && req.user.role !== 'admin') {
       return res.status(403).json({ message: 'Not authorized to view this expense edit history' });
     }
 
@@ -460,7 +498,7 @@ exports.getGroupExpenseEditHistory = async (req, res) => {
     const group = await Group.findById(req.params.groupId);
     if (!group) return res.status(404).json({ message: 'Group not found' });
 
-    if (!isGroupMember(group, req.user._id)) {
+    if (!isGroupMember(group, req.user._id) && req.user.role !== 'admin') {
       return res.status(403).json({ message: 'Not authorized to view group edit history' });
     }
 

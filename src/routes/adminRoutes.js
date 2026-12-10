@@ -24,6 +24,10 @@ router.delete('/users/:id', adminController.deleteUser);
 // Group Management
 router.get('/groups', adminController.getAllGroups);
 router.get('/groups/:id', adminController.getGroupById);
+router.put('/groups/:id', adminController.updateGroup);
+router.post('/groups/:id/members', adminController.addGroupMember);
+router.delete('/groups/:id/members/:userId', adminController.removeGroupMember);
+router.post('/groups/:id/expenses', adminController.addGroupExpense);
 router.delete('/groups/:id', adminController.deleteGroup);
 
 // Expense Monitoring
