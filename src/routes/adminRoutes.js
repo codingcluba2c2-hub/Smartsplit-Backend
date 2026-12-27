@@ -28,6 +28,7 @@ router.put('/groups/:id', adminController.updateGroup);
 router.post('/groups/:id/members', adminController.addGroupMember);
 router.delete('/groups/:id/members/:userId', adminController.removeGroupMember);
 router.post('/groups/:id/expenses', adminController.addGroupExpense);
+router.post('/groups/:id/settlements', adminController.addGroupSettlement);
 router.delete('/groups/:id', adminController.deleteGroup);
 
 // Expense Monitoring
@@ -39,6 +40,11 @@ router.patch('/settlements/:id/force-complete', adminController.forceCompleteSet
 router.patch('/settlements/:id/reject', adminController.rejectSettlement);
 router.patch('/settlements/:id/flag', adminController.flagSettlement);
 router.delete('/settlements/:id', adminController.deleteSettlement);
+
+// User Chats & Message Audit
+router.get('/chats', adminController.getAllChatThreads);
+router.get('/chats/:threadId/messages', adminController.getChatThreadMessages);
+router.delete('/chats/messages/:messageId', adminController.deleteAdminChatMessage);
 
 // Report/Dispute System
 router.get('/reports', adminController.getAllReports);

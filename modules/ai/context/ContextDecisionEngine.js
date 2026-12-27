@@ -38,8 +38,8 @@ class ContextDecisionEngine {
       case 'Database':
         rules.requiresDB = true;
         rules.requiresHistory = true;
-        rules.maxTokens = 800; // Leave room for data
-        rules.maxLengthStyle = '80 words';
+        rules.maxTokens = 2500; // Leave room for per-group expense and balance data
+        rules.maxLengthStyle = 'concise and structured (use Markdown table for group breakdowns)';
         break;
       case 'Unknown':
       default:

@@ -4,25 +4,32 @@ class ContextManager {
     this.sessions = {};
   }
   
+  _sessionKey(userId, sessionId) {
+    return `${String(userId || 'anonymous')}_${String(sessionId || 'default')}`;
+  }
+
   getSession(userId, sessionId) {
-    if (!this.sessions[sessionId]) {
-      this.sessions[sessionId] = {
+    const key = this._sessionKey(userId, sessionId);
+    if (!this.sessions[key]) {
+      this.sessions[key] = {
         userId,
-        sessionId,
+        sessionId: sessionId || 'default',
         history: [],
         lastIntent: null
       };
     }
-    return this.sessions[sessionId];
+    this.sessions[key].userId = userId;
+    return this.sessions[key];
   }
   
-  updateSession(sessionId, message, intent) {
-    if (this.sessions[sessionId]) {
-      this.sessions[sessionId].history.push(message);
-      if (this.sessions[sessionId].history.length > 10) {
-        this.sessions[sessionId].history.shift();
+  updateSession(sessionId, message, intent, userId = null) {
+    const key = userId ? this._sessionKey(userId, sessionId) : Object.keys(this.sessions).find((k) => k.endsWith(`_${String(sessionId || 'default')}`));
+    if (key && this.sessions[key]) {
+      this.sessions[key].history.push(message);
+      if (this.sessions[key].history.length > 10) {
+        this.sessions[key].history.shift();
       }
-      this.sessions[sessionId].lastIntent = intent;
+      this.sessions[key].lastIntent = intent;
     }
   }
 

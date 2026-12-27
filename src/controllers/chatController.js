@@ -9,11 +9,12 @@ exports.getChatMessages = async (req, res) => {
   try {
     const { groupId } = req.params;
     
-    // Verify user is member of the group
-    const group = await Group.findOne({
-      _id: groupId,
-      'members.user': req.user._id
-    });
+    // Verify user is member of the group (or platform admin)
+    const groupFilter = req.user?.role === 'admin'
+      ? { _id: groupId }
+      : { _id: groupId, 'members.user': req.user._id };
+
+    const group = await Group.findOne(groupFilter);
 
     if (!group) {
       return res.status(403).json({ message: 'Not authorized to view this chat' });
@@ -39,11 +40,12 @@ exports.sendMessage = async (req, res) => {
       return res.status(400).json({ message: 'Message content is required' });
     }
 
-    // Verify user is member of the group
-    const group = await Group.findOne({
-      _id: groupId,
-      'members.user': req.user._id
-    });
+    // Verify user is member of the group (or platform admin)
+    const groupFilter = req.user?.role === 'admin'
+      ? { _id: groupId }
+      : { _id: groupId, 'members.user': req.user._id };
+
+    const group = await Group.findOne(groupFilter);
 
     if (!group) {
       return res.status(403).json({ message: 'Not authorized to post in this chat' });

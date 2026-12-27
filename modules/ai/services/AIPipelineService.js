@@ -89,8 +89,16 @@ class AIPipelineService {
     bestIntent.matchedRegex = regexMatches;
     trace.endStage(sIntent, 'SUCCESS', bestIntent.intent, bestIntent.confidence, bestIntent.reason);
     
-    // 7. Context Management
+    // 7. Context Management (strictly isolated per authenticated userId + sessionId)
     const sessionContext = contextManager.getSession(userId, sessionId);
+    const UserModel = require('../../../src/models/User');
+    let authenticatedUserName = 'User';
+    if (userId && userId !== 'anonymous') {
+      try {
+        const uDoc = await UserModel.findById(userId).select('name').lean();
+        if (uDoc?.name) authenticatedUserName = uDoc.name;
+      } catch (_) {}
+    }
     
     // 7b. Context Decision
     const ContextDecisionEngine = require('../context/ContextDecisionEngine');
@@ -139,48 +147,60 @@ class AIPipelineService {
     } 
     else if (bestIntent.intent === 'Database' && contextRules.requiresDB) {
       const sDb = trace.startStage('Database Lookup');
-      const systemPromptResult = promptBuilder.buildPrompt(bestIntent.intent, { name: 'User' }, {}, contextRules);
-      const tools = toolManager.getToolSchemas();
-      
-      const llmResult = await llmRouter.callTools([{ role: 'system', content: systemPromptResult.finalPrompt }, { role: 'user', content: text }], tools);
-      
-      if (llmResult.toolCalls && llmResult.toolCalls.length > 0) {
-        toolsExecuted = true;
-        const toolResponses = await toolManager.executeParallel(llmResult.toolCalls, sessionContext);
-        trace.endStage(sDb, 'SUCCESS', 'Tools Executed', 1.0, 'Fetched database records', { tools: llmResult.toolCalls.map(t => t.name || (t.function && t.function.name) || 'Unknown Tool') });
-        
-        // --- TEMPLATE ENGINE INTERCEPTION ---
-        const sTemp = trace.startStage('Template Engine');
-        const TemplateEngine = require('../template/TemplateEngine');
-        const templateResult = await TemplateEngine.generate('Database', 'Database', { ...sessionContext, toolResponses });
-        if (templateResult.success) {
-          trace.endStage(sTemp, 'SUCCESS', templateResult.response, 1.0, 'Template matched', { template: templateResult.templateUsed });
-          trace.recordSkip('LLM Router', 'Template Engine successfully formatted DB response');
-          
-          finalResponse = templateResult.response;
-          const sFinal = trace.startStage('Final Response');
-          trace.endStage(sFinal, 'SUCCESS', finalResponse, 1.0, '');
-          await trace.commit(finalResponse);
-          
-          return this._formatReturn(finalResponse, text, 'TemplateEngine_Hit', 1.0, `Template Matched`, startTime, { toolsExecuted, traceId: trace.traceId });
-        }
-        trace.endStage(sTemp, 'SKIPPED', null, 0, 'No DB template found');
-        // --- END TEMPLATE INTERCEPTION ---
+      const execContext = { ...sessionContext, userId };
 
-        const sBuilder = trace.startStage('Prompt Construction');
-        const promptResult = promptBuilder.buildPrompt(bestIntent.intent, { name: 'User' }, { toolResponses }, contextRules);
-        trace.endStage(sBuilder, 'SUCCESS', 'Prompt Built', 1.0, 'Context Applied', promptResult.metrics);
+      // Fast deterministic parallel execution of user-scoped financial DB tools (~150ms, immune to LLM 503 latency)
+      toolsExecuted = true;
+      const selectedToolCalls = [
+        { name: 'GetExpenses', arguments: { limit: 10 } },
+        { name: 'GetBalance', arguments: {} }
+      ];
+      const toolResponses = await toolManager.executeParallel(selectedToolCalls, execContext);
+      trace.endStage(sDb, 'SUCCESS', 'Tools Executed', 1.0, 'Fetched user-scoped database records', {
+        tools: selectedToolCalls.map(t => t.name)
+      });
 
-        const sLlm = trace.startStage('LLM Router');
-        trace.geminiCalled = true;
-        const synthesizeResult = await llmRouter.generate([
-          { role: 'user', content: promptResult.finalPrompt + `\n\nUser Question: ${text}` }
+      // --- TEMPLATE ENGINE INTERCEPTION ---
+      const sTemp = trace.startStage('Template Engine');
+      const TemplateEngine = require('../template/TemplateEngine');
+      const templateResult = await TemplateEngine.generate('Database', 'Database', { ...execContext, toolResponses });
+      if (templateResult.success) {
+        trace.endStage(sTemp, 'SUCCESS', templateResult.response, 1.0, 'Template matched', { template: templateResult.templateUsed });
+        trace.recordSkip('LLM Router', 'Template Engine successfully formatted DB response');
+
+        finalResponse = templateResult.response;
+        const sFinal = trace.startStage('Final Response');
+        trace.endStage(sFinal, 'SUCCESS', finalResponse, 1.0, '');
+        await trace.commit(finalResponse);
+
+        return this._formatReturn(finalResponse, text, 'TemplateEngine_Hit', 1.0, `Template Matched`, startTime, { toolsExecuted, traceId: trace.traceId });
+      }
+      trace.endStage(sTemp, 'SKIPPED', null, 0, 'No DB template found');
+      // --- END TEMPLATE INTERCEPTION ---
+
+      const sBuilder = trace.startStage('Prompt Construction');
+      const promptResult = promptBuilder.buildPrompt(bestIntent.intent, { name: authenticatedUserName }, { toolResponses }, contextRules);
+      trace.endStage(sBuilder, 'SUCCESS', 'Prompt Built', 1.0, 'Context Applied', promptResult.metrics);
+
+      const sLlm = trace.startStage('LLM Router');
+      trace.geminiCalled = true;
+      try {
+        const llmTimeoutMs = 9000;
+        const synthesizeResult = await Promise.race([
+          llmRouter.generate([
+            { role: 'user', content: promptResult.finalPrompt + `\n\nUser Question: ${text}` }
+          ]),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('LLM synthesis timeout exceeded 9s')), llmTimeoutMs))
         ]);
-        finalResponse = synthesizeResult.content;
-        trace.endStage(sLlm, 'SUCCESS', finalResponse, 1.0, 'Synthesized tool results', { provider: 'gemini', tokens: synthesizeResult.usage?.totalTokens });
-      } else {
-        trace.endStage(sDb, 'ERROR', null, 0, 'No tools selected by LLM');
-        finalResponse = "I couldn't fetch your account details at the moment. Please try again later.";
+        finalResponse = synthesizeResult?.content;
+        trace.endStage(sLlm, 'SUCCESS', finalResponse, 1.0, 'Synthesized tool results', { provider: 'gemini', tokens: synthesizeResult?.usage?.totalTokens });
+      } catch (llmSynthErr) {
+        console.warn('[AIPipelineService] Fast fallback to deterministic DB formatter:', llmSynthErr.message);
+        trace.endStage(sLlm, 'SKIPPED', null, 0, 'Used fast deterministic DB formatter');
+      }
+
+      if (!finalResponse || !String(finalResponse).trim()) {
+        finalResponse = this._formatDeterministicDbSummary(toolResponses, authenticatedUserName);
       }
     } 
     else if (contextRules.requiresRAG) {
@@ -342,7 +362,7 @@ class AIPipelineService {
     finalResponse = outputGuard.sanitize(finalResponse);
 
     // 10. Update Memory
-    contextManager.updateSession(sessionId, { user: rawText, bot: finalResponse }, bestIntent.intent);
+    contextManager.updateSession(sessionId, { user: rawText, bot: finalResponse }, bestIntent.intent, userId);
     
     const sFinal = trace.startStage('Final Response');
     trace.endStage(sFinal, 'SUCCESS', finalResponse, 1.0, '');
@@ -353,6 +373,52 @@ class AIPipelineService {
       usedRAG ? 'Answered via Enterprise Knowledge Base' : bestIntent.reason, startTime, 
       { matchedRegex: regexMatches, matchedAliases: aliasResult.matchedAliases, toolsExecuted, traceId: trace.traceId }
     );
+  }
+
+  _formatDeterministicDbSummary(toolResponses = [], userName = 'User') {
+    const expData = toolResponses.find((r) => r && r.totalGroupExpensesAllGroups !== undefined && Array.isArray(r.recentExpenses));
+    const balData = toolResponses.find((r) => r && r.pendingAmountToPay !== undefined);
+    const data = expData || balData;
+    if (!data || data.error) {
+      return data?.error || "I couldn't fetch your account summary right now. Please try again.";
+    }
+
+    const fmt = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    const lines = [`Here is **${data.userName || userName}'s** verified SmartSplit financial summary across **${data.totalGroups || 0} groups**:`];
+
+    if (expData) {
+      lines.push(`\n- **Total Group Expenses:** ${fmt(expData.totalGroupExpensesAllGroups)} (${expData.totalExpenseEntriesCount || 0} entries)`);
+      lines.push(`- **Total Paid by You:** ${fmt(expData.totalPaidByYouAllGroups)}`);
+      lines.push(`- **Your Total Share:** ${fmt(expData.totalYourShareAllGroups)}`);
+    }
+    if (balData) {
+      lines.push(`- **Net Balance:** ${fmt(balData.totalBalance)} (Owed to you: ${fmt(balData.pendingAmountToReceive)} | You owe: ${fmt(balData.pendingAmountToPay)})`);
+    }
+
+    const groups = (expData?.groupBreakdown || balData?.groupBreakdown || []).slice(0, 10);
+    if (groups.length > 0) {
+      lines.push('\n| Group | Total Expense | Paid by You | Your Share | Net Balance |');
+      lines.push('| :--- | ---: | ---: | ---: | ---: |');
+      groups.forEach((g) => {
+        const totalExp = g.totalGroupExpenses ?? g.groupTotalExpense ?? 0;
+        const paid = g.paidByYou ?? g.totalPaidByYou ?? 0;
+        const share = g.yourShare ?? g.yourTotalShare ?? 0;
+        const net = g.netBalance ?? 0;
+        lines.push(`| ${g.groupName} | ${fmt(totalExp)} | ${fmt(paid)} | ${fmt(share)} | ${net >= 0 ? `+${fmt(net)}` : `-${fmt(Math.abs(net))}`} |`);
+      });
+    }
+
+    const recent = (expData?.recentExpenses || []).slice(0, 5);
+    if (recent.length > 0) {
+      lines.push('\n### Recent Expenses');
+      lines.push('| Date | Description | Group | Paid By | Amount |');
+      lines.push('| :--- | :--- | :--- | :--- | ---: |');
+      recent.forEach((r) => {
+        lines.push(`| ${r.date} | ${r.description} | ${r.groupName} | ${r.paidBy} | ${fmt(r.amount)} |`);
+      });
+    }
+
+    return lines.join('\n');
   }
 
   _formatReturn(response, normalizedText, intent, confidence, reason, startTime, extra = {}) {

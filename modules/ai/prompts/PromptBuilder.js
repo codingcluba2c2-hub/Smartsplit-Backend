@@ -48,6 +48,7 @@ Guidelines:
 
     if (rules.requiresDB && dataContext.toolResponses) {
       loadedSources.push('Database');
+      prompt += `5. CRITICAL FOR DATABASE QUERIES: Use ONLY the exact numbers, ₹ INR amounts, group names, and user balances provided in Database Context below. NEVER invent sample trips, USD ($) amounts, or dummy expenses. Only report data belonging to ${userContext.name || 'this user'}.\n`;
       const dbStr = `Database Context:\nTool responses: ${JSON.stringify(dataContext.toolResponses)}\n`;
       prompt += dbStr;
       promptTokens += dbStr.length / 4;

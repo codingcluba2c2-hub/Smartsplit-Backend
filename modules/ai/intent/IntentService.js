@@ -27,8 +27,8 @@ class IntentService {
     if (faq.confidence >= 0.8) return faq;
     
     // 5. Personal Data (Database Queries)
-    // Local regex to detect if user is asking about balances, owes, groups
-    if (/(balance|owe|pay|due|group|how much|my share|pending)/.test(lowerText)) {
+    // Local regex to detect if user is asking about balances, expenses, totals, owes, groups, settlements
+    if (/(expense|expenses|total|spend|spent|spending|balance|owe|owes|owed|pay|paid|due|dues|group|groups|how much|my share|share|pending|settle|settlement|settlements|transaction|transactions|recent|summary|overview|dashboard|report|history|friend|friends|member|members|kharch|kitna|hisab|hisaab|baki|len|den)/.test(lowerText)) {
       return new IntentResult('Database', 100, 'User is asking about personal account data');
     }
     

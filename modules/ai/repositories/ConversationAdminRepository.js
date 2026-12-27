@@ -7,67 +7,100 @@ class ConversationAdminRepository {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    const matchToday = {
-      $match: {
-        createdAt: { $gte: today },
-        isDeleted: { $ne: true }
-      }
-    };
-
-    const statsPipeline = [
-      matchToday,
-      {
-        $group: {
-          _id: null,
-          total: { $sum: 1 },
-          resolved: { $sum: { $cond: [{ $eq: ["$status", "Closed"] }, 1, 0] } },
-          escalated: { $sum: { $cond: [{ $eq: ["$status", "Handoff"] }, 1, 0] } },
-          fallback: { $sum: { $cond: [{ $eq: ["$metadata.source", "Fallback"] }, 1, 0] } },
-          avgConfidence: { $avg: "$metadata.confidence" },
-          avgLatency: { $avg: "$metadata.latency" }
+    const [convResults, todayConvCount, msgResults, todayMsgCount] = await Promise.all([
+      Conversations.aggregate([
+        { $match: { isDeleted: { $ne: true } } },
+        {
+          $group: {
+            _id: null,
+            totalConversations: { $sum: 1 },
+            activeConversations: { $sum: { $cond: [{ $eq: ["$status", "Active"] }, 1, 0] } },
+            resolved: { $sum: { $cond: [{ $eq: ["$status", "Closed"] }, 1, 0] } },
+            escalated: { $sum: { $cond: [{ $eq: ["$status", "Handoff"] }, 1, 0] } },
+            fallback: { $sum: { $cond: [{ $eq: ["$metadata.source", "Fallback"] }, 1, 0] } },
+            avgConfidence: { $avg: "$metadata.confidence" },
+            avgLatency: { $avg: "$metadata.latency" }
+          }
         }
-      }
-    ];
+      ]),
+      Conversations.countDocuments({ createdAt: { $gte: today }, isDeleted: { $ne: true } }),
+      ConversationHistory.aggregate([
+        { $match: { isDeleted: { $ne: true } } },
+        {
+          $group: {
+            _id: null,
+            totalMessages: { $sum: 1 },
+            totalTokens: { $sum: { $ifNull: ["$tokenCount", 0] } }
+          }
+        }
+      ]),
+      ConversationHistory.countDocuments({ createdAt: { $gte: today }, isDeleted: { $ne: true } })
+    ]);
 
-    const results = await Conversations.aggregate(statsPipeline);
-    
-    // Default stats if no conversations today
-    if (!results || results.length === 0) {
-      return {
-        total: 0, resolved: 0, escalated: 0, fallback: 0, avgConfidence: 0, avgLatency: 0,
-        resolvedRate: 0, fallbackRate: 0
-      };
-    }
+    const data = convResults[0] || {
+      totalConversations: 0,
+      activeConversations: 0,
+      resolved: 0,
+      escalated: 0,
+      fallback: 0,
+      avgConfidence: 0,
+      avgLatency: 0
+    };
+    const msgData = msgResults[0] || { totalMessages: 0, totalTokens: 0 };
 
-    const data = results[0];
-    const resolvedRate = data.total > 0 ? (data.resolved / data.total) * 100 : 0;
-    const fallbackRate = data.total > 0 ? (data.fallback / data.total) * 100 : 0;
+    const total = data.totalConversations || 0;
+    const resolvedRate = total > 0 ? (data.resolved / total) * 100 : 0;
+    const fallbackRate = total > 0 ? (data.fallback / total) * 100 : 0;
 
-    return { ...data, resolvedRate, fallbackRate };
+    return {
+      total: todayConvCount,
+      totalConversations: total,
+      activeConversations: data.activeConversations || 0,
+      todayConversations: todayConvCount,
+      totalMessages: msgData.totalMessages || 0,
+      todayMessages: todayMsgCount,
+      totalTokens: msgData.totalTokens || 0,
+      resolved: data.resolved || 0,
+      escalated: data.escalated || 0,
+      fallback: data.fallback || 0,
+      avgConfidence: data.avgConfidence || 0,
+      avgLatency: data.avgLatency || 0,
+      resolvedRate,
+      fallbackRate
+    };
   }
 
   async getPaginatedConversations(filters, page, limit, sortObj) {
     const skip = (page - 1) * limit;
-    
+
     const matchStage = { $match: { isDeleted: { $ne: true } } };
-    
-    if (filters.search) {
-      const searchRegex = new Regex(filters.search, 'i');
-      matchStage.$match.$or = [
-        { _id: mongoose.Types.ObjectId.isValid(filters.search) ? mongoose.Types.ObjectId(filters.search) : null },
-        { title: searchRegex },
-        { "metadata.topic": searchRegex }
-      ].filter(Boolean);
-    }
-    
-    if (filters.status) matchStage.$match.status = filters.status;
+
+    if (filters.status && filters.status !== 'all') matchStage.$match.status = filters.status;
     if (filters.source) matchStage.$match['metadata.source'] = filters.source;
     if (filters.intent) matchStage.$match['metadata.intent'] = filters.intent;
-    
+
     if (filters.dateFrom || filters.dateTo) {
       matchStage.$match.createdAt = {};
       if (filters.dateFrom) matchStage.$match.createdAt.$gte = new Date(filters.dateFrom);
       if (filters.dateTo) matchStage.$match.createdAt.$lte = new Date(filters.dateTo);
+    }
+
+    const searchStage = [];
+    if (filters.search && filters.search.trim()) {
+      const q = filters.search.trim();
+      const searchRegex = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const orConds = [
+        { title: searchRegex },
+        { "metadata.topic": searchRegex },
+        { "user.name": searchRegex },
+        { "user.email": searchRegex },
+        { "user.username": searchRegex },
+        { lastMessage: searchRegex }
+      ];
+      if (mongoose.Types.ObjectId.isValid(q)) {
+        orConds.push({ _id: new mongoose.Types.ObjectId(q) });
+      }
+      searchStage.push({ $match: { $or: orConds } });
     }
 
     const pipeline = [
@@ -82,25 +115,55 @@ class ConversationAdminRepository {
       },
       { $unwind: { path: '$user', preserveNullAndEmptyArrays: true } },
       {
+        $lookup: {
+          from: 'conversationhistories',
+          let: { convId: '$_id' },
+          pipeline: [
+            { $match: { $expr: { $eq: ['$conversationId', '$$convId'] }, isDeleted: { $ne: true } } },
+            { $sort: { createdAt: -1 } },
+            {
+              $group: {
+                _id: null,
+                messageCount: { $sum: 1 },
+                totalTokens: { $sum: { $ifNull: ['$tokenCount', 0] } },
+                lastMessage: { $first: '$content' },
+                lastRole: { $first: '$role' },
+                lastMessageAt: { $first: '$createdAt' }
+              }
+            }
+          ],
+          as: 'historyStats'
+        }
+      },
+      { $unwind: { path: '$historyStats', preserveNullAndEmptyArrays: true } },
+      {
+        $project: {
+          _id: 1,
+          userId: 1,
+          title: 1,
+          status: 1,
+          metadata: 1,
+          createdAt: 1,
+          updatedAt: 1,
+          username: "$user.username",
+          email: "$user.email",
+          name: "$user.name",
+          avatar: "$user.avatar",
+          messageCount: { $ifNull: ['$historyStats.messageCount', 0] },
+          totalTokens: { $ifNull: ['$historyStats.totalTokens', 0] },
+          lastMessage: { $ifNull: ['$historyStats.lastMessage', ''] },
+          lastRole: { $ifNull: ['$historyStats.lastRole', 'user'] },
+          lastMessageAt: { $ifNull: ['$historyStats.lastMessageAt', '$updatedAt'] }
+        }
+      },
+      ...searchStage,
+      {
         $facet: {
           metadata: [{ $count: "total" }],
           data: [
-            { $sort: sortObj || { createdAt: -1 } },
+            { $sort: sortObj || { lastMessageAt: -1, createdAt: -1 } },
             { $skip: skip },
-            { $limit: limit },
-            {
-              $project: {
-                _id: 1,
-                title: 1,
-                status: 1,
-                metadata: 1,
-                createdAt: 1,
-                updatedAt: 1,
-                username: "$user.username",
-                email: "$user.email",
-                name: "$user.name"
-              }
-            }
+            { $limit: limit }
           ]
         }
       }
@@ -128,6 +191,7 @@ class ConversationAdminRepository {
       {
         $project: {
           _id: 1,
+          userId: 1,
           title: 1,
           status: 1,
           metadata: 1,
@@ -135,7 +199,9 @@ class ConversationAdminRepository {
           updatedAt: 1,
           username: "$user.username",
           email: "$user.email",
-          name: "$user.name"
+          name: "$user.name",
+          avatar: "$user.avatar",
+          mobile: "$user.mobile"
         }
       }
     ]);

@@ -31,15 +31,18 @@ class GetBalance extends ITool {
       
       let totalOwes = 0;
       let totalOwedToUser = 0;
+      let totalGroupExpensesAllGroups = 0;
       let groupDetails = [];
 
       for (const group of groups) {
         try {
           const summary = await balanceService.calculateGroupBalances(group._id);
-          const memberBalance = summary.memberBalances.find(m => m.user._id.toString() === userId.toString());
-          
+          totalGroupExpensesAllGroups += Number(summary.totalExpense || 0);
+          const memberBalance = summary.memberBalances.find(
+            (m) => (m.user?._id || m.user || '').toString() === userId.toString()
+          );
+
           if (memberBalance) {
-            // netBalance < 0 means user owes money. netBalance > 0 means user is owed money.
             if (memberBalance.netBalance < 0) {
               totalOwes += Math.abs(memberBalance.netBalance);
             } else if (memberBalance.netBalance > 0) {
@@ -48,9 +51,11 @@ class GetBalance extends ITool {
 
             groupDetails.push({
               groupName: group.name,
-              netBalance: memberBalance.netBalance,
-              totalPaidByYou: memberBalance.totalPaid,
-              yourTotalShare: memberBalance.totalShare
+              groupTotalExpense: Number((summary.totalExpense || 0).toFixed(2)),
+              totalSettled: Number((summary.totalSettled || 0).toFixed(2)),
+              netBalance: Number((memberBalance.netBalance || 0).toFixed(2)),
+              totalPaidByYou: Number((memberBalance.totalPaid || 0).toFixed(2)),
+              yourTotalShare: Number((memberBalance.totalShare || 0).toFixed(2))
             });
           }
         } catch (err) {
@@ -58,11 +63,15 @@ class GetBalance extends ITool {
         }
       }
 
+      const netTotalBalance = Number((totalOwedToUser - totalOwes).toFixed(2));
+
       return {
         userName: user ? user.name : 'Unknown',
         totalGroups: groupCount,
-        pendingAmountToPay: totalOwes,
-        pendingAmountToReceive: totalOwedToUser,
+        totalGroupExpensesAllGroups: Number(totalGroupExpensesAllGroups.toFixed(2)),
+        totalBalance: netTotalBalance,
+        pendingAmountToPay: Number(totalOwes.toFixed(2)),
+        pendingAmountToReceive: Number(totalOwedToUser.toFixed(2)),
         currency: 'INR',
         groupBreakdown: groupDetails
       };

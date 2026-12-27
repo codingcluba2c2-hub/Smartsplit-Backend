@@ -9,6 +9,7 @@ const AdminActivityLog = require('../models/AdminActivityLog');
 const Notification = require('../models/Notification');
 const Session = require('../models/Session');
 const OTP = require('../models/OTP');
+const Chat = require('../models/Chat');
 const { calculateGroupSummary } = require('../services/balanceService');
 const { uploadToCloudinary } = require('../services/cloudinaryService');
 const { isUserOnline } = require('../services/socketService');
@@ -603,12 +604,22 @@ exports.deleteUser = async (req, res) => {
 // Group Management
 exports.getAllGroups = async (req, res) => {
   try {
-    const { page = 1, limit = 10, search = '' } = req.query;
-    const skip = (page - 1) * limit;
+    const { page = 1, limit = 10, search = '', category = '', status = '' } = req.query;
+    const parsedPage = Math.max(1, parseInt(page) || 1);
+    const parsedLimit = Math.max(1, parseInt(limit) || 10);
+    const skip = (parsedPage - 1) * parsedLimit;
 
     const filter = {};
     if (search) {
       filter.name = { $regex: search, $options: 'i' };
+    }
+    if (category && category !== 'all') {
+      filter.category = category;
+    }
+    if (status === 'archived') {
+      filter.isArchived = true;
+    } else if (status === 'active') {
+      filter.isArchived = { $ne: true };
     }
 
     const groups = await Group.find(filter)
@@ -616,15 +627,49 @@ exports.getAllGroups = async (req, res) => {
       .populate('members.user', 'name email avatar')
       .sort({ createdAt: -1 })
       .skip(skip)
-      .limit(parseInt(limit));
+      .limit(parsedLimit)
+      .lean();
+
+    const groupIds = groups.map((g) => g._id);
+    const expenseAgg = groupIds.length
+      ? await Expense.aggregate([
+          { $match: { groupId: { $in: groupIds } } },
+          {
+            $group: {
+              _id: '$groupId',
+              totalExpenses: { $sum: '$amount' },
+              expensesCount: { $sum: 1 }
+            }
+          }
+        ])
+      : [];
+
+    const statsByGroupId = new Map(
+      expenseAgg.map((item) => [
+        item._id.toString(),
+        {
+          totalExpenses: Number((item.totalExpenses || 0).toFixed(2)),
+          expensesCount: item.expensesCount || 0
+        }
+      ])
+    );
+
+    const groupsWithTotals = groups.map((group) => {
+      const stats = statsByGroupId.get(group._id.toString());
+      return {
+        ...group,
+        totalExpenses: stats ? stats.totalExpenses : 0,
+        expensesCount: stats ? stats.expensesCount : 0
+      };
+    });
 
     const total = await Group.countDocuments(filter);
 
     res.json({
-      groups,
+      groups: groupsWithTotals,
       total,
-      page: parseInt(page),
-      pages: Math.ceil(total / limit)
+      page: parsedPage,
+      pages: Math.ceil(total / parsedLimit)
     });
   } catch (error) {
     console.error('Error in getAllGroups:', error);
@@ -911,6 +956,87 @@ exports.addGroupExpense = async (req, res) => {
     res.status(201).json(expense);
   } catch (error) {
     console.error('Error in admin addGroupExpense:', error);
+    res.status(500).json({ message: error.message || 'Server error' });
+  }
+};
+
+exports.addGroupSettlement = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const {
+      payerId,
+      receiverId,
+      amount,
+      paymentType = 'UPI',
+      status = 'pending',
+      screenshot = '',
+      note = ''
+    } = req.body || {};
+
+    const group = await Group.findById(id);
+    if (!group) {
+      return res.status(404).json({ message: 'Group not found' });
+    }
+
+    const memberIds = new Set(group.members.map((m) => (m.user?._id || m.user || '').toString()));
+    if (!payerId || !memberIds.has(String(payerId)) || !receiverId || !memberIds.has(String(receiverId))) {
+      return res.status(400).json({ message: 'Payer and receiver must be valid members of this group' });
+    }
+
+    if (String(payerId) === String(receiverId)) {
+      return res.status(400).json({ message: 'Payer and receiver cannot be the same user' });
+    }
+
+    const parsedAmount = Number(amount);
+    if (!parsedAmount || parsedAmount <= 0) {
+      return res.status(400).json({ message: 'Settlement amount must be greater than zero' });
+    }
+
+    let screenshotURL = '';
+    if (screenshot && screenshot.startsWith('data:')) {
+      screenshotURL = await uploadToCloudinary(screenshot, 'smartsplit_settlements');
+    } else if (screenshot) {
+      screenshotURL = screenshot;
+    }
+
+    const normalizedStatus = status === 'completed' ? 'completed' : 'pending';
+    const settlement = await Settlement.create({
+      groupId: id,
+      payerId,
+      receiverId,
+      addedBy: req.user._id,
+      amount: parsedAmount,
+      paymentType: paymentType === 'CASH' ? 'CASH' : 'UPI',
+      screenshot: screenshotURL,
+      note: String(note || '').trim(),
+      status: normalizedStatus,
+      ...(normalizedStatus === 'completed'
+        ? {
+            adminApproved: true,
+            adminApprovedBy: req.user._id,
+            adminApprovedAt: new Date()
+          }
+        : {})
+    });
+
+    await AdminActivityLog.create({
+      adminId: req.user._id,
+      action: 'ADMIN_CREATE_SETTLEMENT',
+      targetId: settlement._id,
+      targetModel: 'Settlement',
+      details: {
+        groupId: id,
+        groupName: group.name,
+        payerId,
+        receiverId,
+        amount: parsedAmount,
+        status: normalizedStatus
+      }
+    }).catch(() => {});
+
+    res.status(201).json(settlement);
+  } catch (error) {
+    console.error('Error in admin addGroupSettlement:', error);
     res.status(500).json({ message: error.message || 'Server error' });
   }
 };
@@ -1821,5 +1947,326 @@ exports.disconnectWhatsAppGateway = async (req, res) => {
       success: false,
       message: error?.message || 'Failed to unlink WhatsApp gateway'
     });
+  }
+};
+
+// Enterprise User Chats & Messages Audit (Admin Only)
+exports.getAllChatThreads = async (req, res) => {
+  try {
+    const { type = 'all', search = '', userId = '' } = req.query;
+
+    const allChats = await Chat.find({})
+      .sort({ timestamp: -1 })
+      .lean();
+
+    const userIds = new Set();
+    const groupIds = new Set();
+
+    for (const msg of allChats) {
+      if (msg.senderId) userIds.add(msg.senderId.toString());
+      if (msg.recipientId) userIds.add(msg.recipientId.toString());
+      if (msg.groupId) groupIds.add(msg.groupId.toString());
+    }
+
+    const validUserIds = [...userIds].filter((id) => mongoose.Types.ObjectId.isValid(id));
+    const validGroupIds = [...groupIds].filter((id) => mongoose.Types.ObjectId.isValid(id));
+
+    const [users, groups] = await Promise.all([
+      validUserIds.length
+        ? User.find({ _id: { $in: validUserIds } })
+            .select('name email avatar mobile mobileNumber role')
+            .lean()
+        : [],
+      validGroupIds.length
+        ? Group.find({ _id: { $in: validGroupIds } })
+            .select('name category members')
+            .lean()
+        : []
+    ]);
+
+    const userMap = new Map(users.map((u) => [u._id.toString(), u]));
+    const groupMap = new Map(groups.map((g) => [g._id.toString(), g]));
+
+    const threadsMap = new Map();
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+
+    let totalMessages = 0;
+    let mediaMessages = 0;
+    let activeTodayMessages = 0;
+
+    for (const msg of allChats) {
+      const senderIdStr = msg.senderId ? msg.senderId.toString() : '';
+      const recipientIdStr = msg.recipientId ? msg.recipientId.toString() : '';
+      const groupIdStr = msg.groupId ? msg.groupId.toString() : '';
+
+      const isGroup = Boolean(groupIdStr);
+      const isDirect = !isGroup && Boolean(senderIdStr && recipientIdStr);
+      if (!isGroup && !isDirect) continue;
+
+      if (type === 'direct' && !isDirect) continue;
+      if (type === 'group' && !isGroup) continue;
+
+      let threadId = '';
+      let participants = [];
+      let groupInfo = null;
+
+      if (isDirect) {
+        const pair = [senderIdStr, recipientIdStr].sort();
+        if (userId && !pair.includes(userId)) continue;
+        threadId = `direct_${pair[0]}_${pair[1]}`;
+        participants = pair.map((uid) => {
+          const found = userMap.get(uid);
+          return (
+            found || {
+              _id: uid,
+              name: uid === senderIdStr ? (msg.senderName || 'Unknown User') : 'Unknown User',
+              email: '',
+              avatar: ''
+            }
+          );
+        });
+      } else {
+        const grp = groupMap.get(groupIdStr);
+        if (
+          userId &&
+          senderIdStr !== userId &&
+          !(grp?.members || []).some((m) => (m.user?._id || m.user || '').toString() === userId)
+        ) {
+          continue;
+        }
+        threadId = `group_${groupIdStr}`;
+        groupInfo = grp
+          ? {
+              _id: grp._id,
+              name: grp.name,
+              category: grp.category || 'General',
+              membersCount: grp.members?.length || 0
+            }
+          : {
+              _id: groupIdStr,
+              name: 'Deleted Group',
+              category: 'General',
+              membersCount: 0
+            };
+      }
+
+      totalMessages += 1;
+      if (msg.mediaUrl || (msg.messageType && msg.messageType !== 'text')) {
+        mediaMessages += 1;
+      }
+      if (msg.timestamp && new Date(msg.timestamp) >= todayStart) {
+        activeTodayMessages += 1;
+      }
+
+      if (!threadsMap.has(threadId)) {
+        threadsMap.set(threadId, {
+          threadId,
+          type: isDirect ? 'direct' : 'group',
+          participants,
+          group: groupInfo,
+          lastMessage: msg.message || (msg.fileName ? `[${msg.messageType || 'file'}] ${msg.fileName}` : `[${msg.messageType || 'media'}]`),
+          lastMessageType: msg.messageType || 'text',
+          lastSenderId: senderIdStr,
+          lastSenderName: userMap.get(senderIdStr)?.name || msg.senderName || 'User',
+          lastTimestamp: msg.timestamp,
+          lastIsDeletedForEveryone: Boolean(msg.isDeletedForEveryone),
+          messageCount: 0,
+          mediaCount: 0,
+          editedCount: 0,
+          deletedCount: 0,
+          unreadCount: 0,
+          searchableChunks: []
+        });
+      }
+
+      const thread = threadsMap.get(threadId);
+      thread.messageCount += 1;
+      if (msg.mediaUrl || (msg.messageType && msg.messageType !== 'text')) thread.mediaCount += 1;
+      if (msg.isEdited) thread.editedCount += 1;
+      if (msg.isDeletedForEveryone) thread.deletedCount += 1;
+      if (!msg.isRead && isDirect) thread.unreadCount += 1;
+      if (msg.message) thread.searchableChunks.push(msg.message.toLowerCase());
+      if (msg.fileName) thread.searchableChunks.push(msg.fileName.toLowerCase());
+    }
+
+    const q = search.trim().toLowerCase();
+    let threads = [...threadsMap.values()].filter((t) => {
+      if (!q) return true;
+      const participantMatch = (t.participants || []).some(
+        (p) =>
+          (p.name || '').toLowerCase().includes(q) ||
+          (p.email || '').toLowerCase().includes(q) ||
+          (p.mobile || p.mobileNumber || '').toLowerCase().includes(q)
+      );
+      const groupMatch = (t.group?.name || '').toLowerCase().includes(q);
+      const msgMatch = t.searchableChunks.some((chunk) => chunk.includes(q));
+      return participantMatch || groupMatch || msgMatch;
+    });
+
+    threads = threads.map(({ searchableChunks, ...rest }) => rest);
+    threads.sort((a, b) => new Date(b.lastTimestamp || 0) - new Date(a.lastTimestamp || 0));
+
+    res.json({
+      threads,
+      stats: {
+        totalThreads: threads.length,
+        directThreads: threads.filter((t) => t.type === 'direct').length,
+        groupThreads: threads.filter((t) => t.type === 'group').length,
+        totalMessages,
+        mediaMessages,
+        activeTodayMessages
+      }
+    });
+  } catch (error) {
+    console.error('Error in getAllChatThreads:', error);
+    res.status(500).json({ message: 'Failed to load chat threads', error: error.message });
+  }
+};
+
+exports.getChatThreadMessages = async (req, res) => {
+  try {
+    const { threadId } = req.params;
+    const { search = '' } = req.query;
+
+    let query = null;
+    let threadMeta = null;
+
+    if (threadId.startsWith('direct_')) {
+      const parts = threadId.split('_');
+      if (parts.length !== 3) {
+        return res.status(400).json({ message: 'Invalid direct thread ID format' });
+      }
+      const [, userA, userB] = parts;
+      const aVariants = mongoose.Types.ObjectId.isValid(userA)
+        ? [new mongoose.Types.ObjectId(userA), userA]
+        : [userA];
+      const bVariants = mongoose.Types.ObjectId.isValid(userB)
+        ? [new mongoose.Types.ObjectId(userB), userB]
+        : [userB];
+
+      query = {
+        $and: [
+          { $or: [{ groupId: null }, { groupId: { $exists: false } }] },
+          {
+            $or: [
+              { senderId: { $in: aVariants }, recipientId: { $in: bVariants } },
+              { senderId: { $in: bVariants }, recipientId: { $in: aVariants } }
+            ]
+          }
+        ]
+      };
+
+      const validPair = [userA, userB].filter((id) => mongoose.Types.ObjectId.isValid(id));
+      const participantUsers = validPair.length
+        ? await User.find({ _id: { $in: validPair } })
+            .select('name email avatar mobile mobileNumber role')
+            .lean()
+        : [];
+      const uMap = new Map(participantUsers.map((u) => [u._id.toString(), u]));
+      threadMeta = {
+        threadId,
+        type: 'direct',
+        participants: [userA, userB].map((id) => uMap.get(id) || { _id: id, name: 'Unknown User', email: '' })
+      };
+    } else if (threadId.startsWith('group_')) {
+      const groupId = threadId.slice('group_'.length);
+      if (!mongoose.Types.ObjectId.isValid(groupId)) {
+        return res.status(400).json({ message: 'Invalid group thread ID' });
+      }
+      query = { groupId: { $in: [new mongoose.Types.ObjectId(groupId), groupId] } };
+      const group = await Group.findById(groupId)
+        .select('name category description members')
+        .populate('members.user', 'name email avatar')
+        .lean();
+      threadMeta = {
+        threadId,
+        type: 'group',
+        group: group || { _id: groupId, name: 'Deleted Group', category: 'General', members: [] }
+      };
+    } else {
+      return res.status(400).json({ message: 'Unsupported thread ID format' });
+    }
+
+    const messages = await Chat.find(query)
+      .sort({ timestamp: 1 })
+      .limit(1000)
+      .lean();
+
+    const senderIds = [...new Set(messages.map((m) => m.senderId?.toString()).filter((id) => mongoose.Types.ObjectId.isValid(id)))];
+    const recipientIds = [...new Set(messages.map((m) => m.recipientId?.toString()).filter((id) => mongoose.Types.ObjectId.isValid(id)))];
+    const lookupIds = [...new Set([...senderIds, ...recipientIds])];
+
+    const lookupUsers = lookupIds.length
+      ? await User.find({ _id: { $in: lookupIds } })
+          .select('name email avatar mobile mobileNumber')
+          .lean()
+      : [];
+    const lookupMap = new Map(lookupUsers.map((u) => [u._id.toString(), u]));
+
+    const q = search.trim().toLowerCase();
+    const enrichedMessages = messages
+      .filter((m) => {
+        if (!q) return true;
+        return (
+          (m.message || '').toLowerCase().includes(q) ||
+          (m.senderName || '').toLowerCase().includes(q) ||
+          (m.fileName || '').toLowerCase().includes(q)
+        );
+      })
+      .map((m) => {
+        const sId = m.senderId?.toString();
+        const rId = m.recipientId?.toString();
+        return {
+          ...m,
+          sender: sId ? lookupMap.get(sId) || { _id: sId, name: m.senderName || 'User' } : { name: m.senderName || 'User' },
+          recipient: rId ? lookupMap.get(rId) || { _id: rId, name: 'User' } : null
+        };
+      });
+
+    res.json({
+      thread: threadMeta,
+      messages: enrichedMessages,
+      total: enrichedMessages.length
+    });
+  } catch (error) {
+    console.error('Error in getChatThreadMessages:', error);
+    res.status(500).json({ message: 'Failed to load conversation messages', error: error.message });
+  }
+};
+
+exports.deleteAdminChatMessage = async (req, res) => {
+  try {
+    const { messageId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(messageId)) {
+      return res.status(400).json({ message: 'Invalid message ID' });
+    }
+
+    const chatMsg = await Chat.findById(messageId);
+    if (!chatMsg) {
+      return res.status(404).json({ message: 'Message not found' });
+    }
+
+    await Chat.findByIdAndDelete(messageId);
+
+    await AdminActivityLog.create({
+      adminId: req.user._id,
+      action: 'DELETE_CHAT_MESSAGE',
+      targetId: chatMsg._id,
+      targetModel: 'Chat',
+      details: {
+        senderId: chatMsg.senderId,
+        senderName: chatMsg.senderName,
+        recipientId: chatMsg.recipientId || null,
+        groupId: chatMsg.groupId || null,
+        messageType: chatMsg.messageType,
+        messagePreview: (chatMsg.message || '').slice(0, 120)
+      }
+    }).catch(() => {});
+
+    res.json({ success: true, message: 'Message permanently removed by Admin' });
+  } catch (error) {
+    console.error('Error in deleteAdminChatMessage:', error);
+    res.status(500).json({ message: 'Failed to delete message', error: error.message });
   }
 };

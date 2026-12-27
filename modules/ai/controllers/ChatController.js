@@ -22,11 +22,12 @@ class ChatController {
     res.setHeader('Connection', 'keep-alive');
 
     const { message, sessionId } = req.body;
+    const userId = req.user ? req.user._id : 'anonymous';
     
     res.write('data: {"status": "processing"}\n\n');
     
     try {
-      const result = await AIPipelineService.processMessage('anonymous', sessionId, message);
+      const result = await AIPipelineService.processMessage(userId, sessionId, message);
       // Simulate chunking for stream
       const chunks = result.response.split(' ');
       for (let i = 0; i < chunks.length; i++) {
