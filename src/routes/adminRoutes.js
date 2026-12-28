@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const adminController = require('../controllers/adminController');
+const tempTripController = require('../controllers/tempTripController');
 const { protect } = require('../middlewares/authMiddleware');
 const adminMiddleware = require('../middlewares/adminMiddleware');
 
@@ -40,6 +41,13 @@ router.patch('/settlements/:id/force-complete', adminController.forceCompleteSet
 router.patch('/settlements/:id/reject', adminController.rejectSettlement);
 router.patch('/settlements/:id/flag', adminController.flagSettlement);
 router.delete('/settlements/:id', adminController.deleteSettlement);
+
+// Temporary Settlements Management
+router.get('/temp-trips', tempTripController.adminGetAllTempTrips);
+router.get('/temp-trips/:id', tempTripController.adminGetTempTripById);
+router.put('/temp-trips/:id', tempTripController.adminUpdateTempTrip);
+router.delete('/temp-trips/:id/expenses/:expenseId', tempTripController.adminDeleteTempTripExpense);
+router.delete('/temp-trips/:id', tempTripController.adminDeleteTempTrip);
 
 // User Chats & Message Audit
 router.get('/chats', adminController.getAllChatThreads);

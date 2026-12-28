@@ -18,6 +18,7 @@ const historyRoutes = require('./routes/historyRoutes');
 const adminRoutes = require('./routes/adminRoutes');
 const chatRoutes = require('./routes/chatRoutes');
 const reportRoutes = require('./routes/reportRoutes');
+const tempTripRoutes = require('./routes/tempTripRoutes');
 const databaseExplorerRoutes = require('./routes/databaseExplorerRoutes');
 const adminRuleRoutes = require('../modules/ai/routes/adminRuleRoutes');
 const aiChatRoutes = require('../modules/ai/routes/chat.routes');
@@ -183,6 +184,7 @@ app.use('/api/admin/ai', adminRuleRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/chat', chatRoutes);
 app.use('/api/reports', reportRoutes);
+app.use('/api/temp-trips', tempTripRoutes);
 app.use('/api/admin/db', databaseExplorerRoutes);
 app.use('/api/ai-chat', aiChatRoutes);
 
