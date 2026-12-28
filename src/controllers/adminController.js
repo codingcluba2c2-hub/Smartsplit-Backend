@@ -15,6 +15,7 @@ const { uploadToCloudinary } = require('../services/cloudinaryService');
 const { isUserOnline } = require('../services/socketService');
 const whatsappService = require('../services/whatsappService');
 const baileysService = require('../services/baileysWhatsAppService');
+const { ensureGroupReportId } = require('../utils/reportCode');
 
 /**
  * Batch-aggregates real platform activity metrics and last login telemetry for a list of user IDs.
@@ -611,7 +612,10 @@ exports.getAllGroups = async (req, res) => {
 
     const filter = {};
     if (search) {
-      filter.name = { $regex: search, $options: 'i' };
+      filter.$or = [
+        { name: { $regex: search, $options: 'i' } },
+        { reportId: { $regex: search, $options: 'i' } }
+      ];
     }
     if (category && category !== 'all') {
       filter.category = category;
@@ -629,6 +633,8 @@ exports.getAllGroups = async (req, res) => {
       .skip(skip)
       .limit(parsedLimit)
       .lean();
+
+    await Promise.all(groups.map((group) => ensureGroupReportId(group)));
 
     const groupIds = groups.map((g) => g._id);
     const expenseAgg = groupIds.length
@@ -724,6 +730,8 @@ exports.getGroupById = async (req, res) => {
       console.log('Group not found for ID:', id);
       return res.status(404).json({ message: 'Group not found in database' });
     }
+
+    await ensureGroupReportId(group);
 
     const expenses = await Expense.find({ groupId: id })
       .populate('paidBy', 'name email avatar')
