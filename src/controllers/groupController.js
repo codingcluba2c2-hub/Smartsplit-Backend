@@ -7,6 +7,122 @@ const { calculateGroupSummary } = require('../services/balanceService');
 const emailService = require('../services/emailService');
 const whatsappService = require('../services/whatsappService');
 const { isUserOnline } = require('../services/socketService');
+const { generateUniqueReportId, ensureGroupReportId } = require('../utils/reportCode');
+
+const normalizeReportCode = (raw) => {
+  return String(raw || '').trim().replace(/^#/, '').replace(/\s+/g, '').toUpperCase();
+};
+
+const findGroupByReportCode = async (rawCode) => {
+  const code = normalizeReportCode(rawCode);
+  if (!code) return null;
+
+  // 1. Exact match on stored 6-digit reportId (primary)
+  let group = await Group.findOne({ reportId: code }).populate([
+    { path: 'members.user', select: 'name email avatar upiId mobile mobileNumber createdAt' },
+    { path: 'createdBy', select: 'name' }
+  ]);
+  if (group) return group;
+
+  // 2. Legacy SSR-YYYYMMDD-XXXX QR link fallback (match last 4 hex chars of _id if unambiguous)
+  const legacyMatch = code.match(/^SSR-\d{8}-([A-F0-9]{4})$/i);
+  if (legacyMatch) {
+    const suffix = legacyMatch[1].toLowerCase();
+    const candidates = await Group.find({}).select('_id').lean();
+    const matched = candidates.find((g) => g._id.toString().toLowerCase().endsWith(suffix));
+    if (matched) {
+      group = await Group.findById(matched._id).populate([
+        { path: 'members.user', select: 'name email avatar upiId mobile mobileNumber createdAt' },
+        { path: 'createdBy', select: 'name' }
+      ]);
+      if (group) return group;
+    }
+  }
+
+  return null;
+};
+
+const sanitizeUserForPublic = (u) => {
+  if (!u || typeof u !== 'object') return u;
+  return {
+    _id: u._id,
+    name: u.name || 'Member',
+    avatar: u.avatar || ''
+  };
+};
+
+const sanitizeGroupPayloadForViewer = ({ groupObj, summary, expenses, settlements, isMember }) => {
+  if (isMember) {
+    return {
+      group: {
+        ...groupObj,
+        summary,
+        expenses,
+        settlements,
+        expensesCount: expenses.length,
+        settlementsCount: settlements.length
+      },
+      expenses,
+      settlements,
+      isMember: true,
+      readOnly: false
+    };
+  }
+
+  // Strip private contact info (email, mobile, upiId) for non-members/guests
+  const publicMembers = (groupObj.members || []).map((m) => ({
+    ...m,
+    user: sanitizeUserForPublic(m.user)
+  }));
+
+  const publicSummary = {
+    ...summary,
+    memberBalances: (summary?.memberBalances || []).map((mb) => ({
+      ...mb,
+      user: sanitizeUserForPublic(mb.user)
+    }))
+  };
+
+  const publicExpenses = (expenses || []).map((exp) => {
+    const obj = typeof exp.toObject === 'function' ? exp.toObject() : { ...exp };
+    return {
+      ...obj,
+      paidBy: sanitizeUserForPublic(obj.paidBy),
+      addedBy: sanitizeUserForPublic(obj.addedBy),
+      participants: (obj.participants || []).map(sanitizeUserForPublic),
+      splitDetails: (obj.splitDetails || []).map((sd) => ({
+        ...sd,
+        user: sanitizeUserForPublic(sd.user)
+      }))
+    };
+  });
+
+  const publicSettlements = (settlements || []).map((s) => {
+    const obj = typeof s.toObject === 'function' ? s.toObject() : { ...s };
+    return {
+      ...obj,
+      payerId: sanitizeUserForPublic(obj.payerId),
+      receiverId: sanitizeUserForPublic(obj.receiverId),
+      addedBy: sanitizeUserForPublic(obj.addedBy)
+    };
+  });
+
+  return {
+    group: {
+      ...groupObj,
+      members: publicMembers,
+      summary: publicSummary,
+      expenses: publicExpenses,
+      settlements: publicSettlements,
+      expensesCount: publicExpenses.length,
+      settlementsCount: publicSettlements.length
+    },
+    expenses: publicExpenses,
+    settlements: publicSettlements,
+    isMember: false,
+    readOnly: true
+  };
+};
 
 const ensureGroupMember = (group, userId) => group.members.some((member) => {
   const memberId = member.user && member.user._id ? member.user._id.toString() : member.user.toString();
@@ -31,11 +147,14 @@ exports.createGroup = async (req, res) => {
       });
     }
 
+    const reportId = await generateUniqueReportId();
+
     const group = await Group.create({
       name,
       description,
       category,
       members,
+      reportId,
       createdBy: req.user._id
     });
 
@@ -56,6 +175,7 @@ exports.getGroups = async (req, res) => {
       ]);
 
     const groupsWithSummary = await Promise.all(groups.map(async (group) => {
+      await ensureGroupReportId(group);
       const [expenses, settlements] = await Promise.all([
         Expense.find({ groupId: group._id }),
         Settlement.find({ groupId: group._id })
@@ -87,6 +207,8 @@ exports.getGroupById = async (req, res) => {
 
     const isMember = ensureGroupMember(group, req.user._id.toString());
     if (!isMember) return res.status(403).json({ message: 'Not authorized to view this group' });
+
+    await ensureGroupReportId(group);
 
     const [expenses, settlements] = await Promise.all([
       Expense.find({ groupId: group._id })
@@ -453,10 +575,12 @@ exports.sendGroupReportEmail = async (req, res) => {
       return res.status(403).json({ message: 'Access denied: not a group member' });
     }
 
+    const reportId = await ensureGroupReportId(group);
+
     await emailService.sendReportEmail({
       to: recipientEmail,
       groupName: group.name,
-      reportId: `SSR-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${id.slice(-4).toUpperCase()}`,
+      reportId,
       subject: subject || '',
       summary: summary || {},
       note: note || '',
@@ -514,17 +638,19 @@ const resolvePublicAppUrl = () => {
   return 'https://smartsplitakhlaque.vercel.app';
 };
 
-const buildOfficialWhatsAppCaption = ({ senderName, groupId, groupName, reportId, summary, settledAmount, note }) => {
+const buildOfficialWhatsAppCaption = ({ senderName, groupId, groupName, reportId, summary, settledAmount, note, isGuest = false }) => {
   const totalExp = Number(summary?.totalExpense || 0).toFixed(2);
   const settled = Number(settledAmount || 0).toFixed(2);
   const pending = Number(summary?.totalOwed || 0).toFixed(2);
   const memberBalances = Array.isArray(summary?.memberBalances) ? summary.memberBalances : [];
-  const groupUrl = `${resolvePublicAppUrl()}/group/${groupId}`;
+  const reportUrl = isGuest
+    ? `${resolvePublicAppUrl()}/report/${encodeURIComponent(reportId)}`
+    : `${resolvePublicAppUrl()}/group/${groupId}`;
 
   const lines = [
     `📊 *SMARTSPLIT FINANCIAL STATEMENT*`,
     `━━━━━━━━━━━━━━━━━━━━━`,
-    `👤 *Sent By:* ${senderName} _(Verified User)_`,
+    `👤 *Sent By:* ${senderName} ${isGuest ? '_(Shared Viewer)_' : '_(Verified User)_'}`,
     `🏷️ *Group:* ${groupName}`,
     `🆔 *Report ID:* ${reportId}`,
     ``,
@@ -565,8 +691,8 @@ const buildOfficialWhatsAppCaption = ({ senderName, groupId, groupName, reportId
 
   lines.push(
     ``,
-    `🔗 *View Live Group Details:*`,
-    groupUrl,
+    `🔗 *View Report Online:*`,
+    reportUrl,
     ``,
     `🔒 _Verified & auto-generated by SmartSplit Enterprise_`
   );
@@ -626,9 +752,7 @@ exports.sendGroupReportWhatsApp = async (req, res) => {
       .filter((s) => s.status === 'completed')
       .reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
 
-    const resolvedReportId =
-      reportId ||
-      `SSR-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${id.slice(-4).toUpperCase()}`;
+    const resolvedReportId = await ensureGroupReportId(group);
 
     const senderName = req.user?.name || 'SmartSplit User';
     const authoritativeCaption = buildOfficialWhatsAppCaption({
@@ -661,6 +785,184 @@ exports.sendGroupReportWhatsApp = async (req, res) => {
     console.error('Error sending report on WhatsApp:', error);
     const statusCode = error?.statusCode || 500;
     res.status(statusCode).json({
+      success: false,
+      code: error?.code || 'WHATSAPP_SEND_FAILED',
+      message: error?.message || 'Failed to send report image on WhatsApp',
+      ...(error?.details ? { details: error.details } : {})
+    });
+  }
+};
+
+// =========================================================================
+// PUBLIC / GLOBAL SEARCH REPORT ENDPOINTS (READ-ONLY FOR NON-MEMBERS)
+// =========================================================================
+
+exports.searchReportByCode = async (req, res) => {
+  try {
+    const rawCode = req.params.reportId;
+    const code = normalizeReportCode(rawCode);
+    if (!code || code.length < 4) {
+      return res.status(400).json({ message: 'Please enter a valid 4 to 6 digit Report ID.' });
+    }
+
+    const group = await findGroupByReportCode(code);
+    if (!group) {
+      return res.status(404).json({ message: `No report found with Report ID "${code}".` });
+    }
+
+    const reportId = await ensureGroupReportId(group);
+    const isMember = req.user ? ensureGroupMember(group, req.user._id.toString()) : false;
+
+    const [expenses, settlements] = await Promise.all([
+      Expense.find({ groupId: group._id })
+        .sort({ date: -1, createdAt: -1 })
+        .populate([
+          { path: 'paidBy', select: 'name avatar upiId' },
+          { path: 'addedBy', select: 'name avatar upiId' },
+          { path: 'participants', select: 'name avatar upiId' },
+          { path: 'splitDetails.user', select: 'name avatar upiId' }
+        ]),
+      Settlement.find({ groupId: group._id })
+        .sort({ createdAt: -1 })
+        .populate([
+          { path: 'payerId', select: 'name avatar email upiId' },
+          { path: 'receiverId', select: 'name avatar email upiId' },
+          { path: 'addedBy', select: 'name avatar email upiId' }
+        ])
+    ]);
+
+    const summary = calculateGroupSummary(expenses, settlements, group);
+    const groupObj = group.toObject();
+    groupObj.reportId = reportId;
+
+    const payload = sanitizeGroupPayloadForViewer({
+      groupObj,
+      summary,
+      expenses,
+      settlements,
+      isMember
+    });
+
+    return res.json({
+      success: true,
+      reportId,
+      ...payload
+    });
+  } catch (error) {
+    console.error('Error searching report by code:', error);
+    return res.status(500).json({ message: 'Failed to look up report. Please try again.' });
+  }
+};
+
+exports.sendPublicReportEmail = async (req, res) => {
+  try {
+    const code = normalizeReportCode(req.params.reportId);
+    const { recipientEmail, note, subject, pdfBase64, summary: clientSummary } = req.body || {};
+
+    if (!recipientEmail || !String(recipientEmail).trim().includes('@')) {
+      return res.status(400).json({ message: 'Valid recipient email is required' });
+    }
+
+    const group = await findGroupByReportCode(code);
+    if (!group) {
+      return res.status(404).json({ message: 'Report not found' });
+    }
+
+    const reportId = await ensureGroupReportId(group);
+    const [expenses, settlements] = await Promise.all([
+      Expense.find({ groupId: group._id }),
+      Settlement.find({ groupId: group._id })
+    ]);
+    const serverSummary = calculateGroupSummary(expenses, settlements, group);
+    const settledAmount = settlements
+      .filter((s) => s.status === 'completed' || s.status === 'admin_approved')
+      .reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
+
+    await emailService.sendReportEmail({
+      to: String(recipientEmail).trim(),
+      groupName: group.name,
+      reportId,
+      subject: subject || '',
+      summary: {
+        totalExpense: serverSummary.totalExpense ?? clientSummary?.totalExpense ?? 0,
+        settledAmount,
+        pendingDues: serverSummary.totalOwed ?? clientSummary?.pendingDues ?? 0,
+        totalMembers: group.members.length
+      },
+      note: note || '',
+      pdfBase64: pdfBase64 || null,
+      senderName: req.user?.name || 'SmartSplit Shared Viewer'
+    });
+
+    return res.json({ success: true, message: `Report #${reportId} emailed to ${String(recipientEmail).trim()}` });
+  } catch (error) {
+    console.error('Error sending public report email:', error);
+    return res.status(500).json({ message: error.message || 'Failed to send report email' });
+  }
+};
+
+exports.sendPublicReportWhatsApp = async (req, res) => {
+  try {
+    const code = normalizeReportCode(req.params.reportId);
+    const { phoneNumber, countryCode, note, imageBase64 } = req.body || {};
+
+    if (!phoneNumber || !String(phoneNumber).trim()) {
+      return res.status(400).json({ success: false, message: 'Recipient WhatsApp number is required' });
+    }
+    if (!imageBase64) {
+      return res.status(400).json({ success: false, message: 'Report image payload is required' });
+    }
+
+    const group = await findGroupByReportCode(code);
+    if (!group) {
+      return res.status(404).json({ success: false, message: 'Report not found' });
+    }
+
+    const reportId = await ensureGroupReportId(group);
+    const isMember = req.user ? ensureGroupMember(group, req.user._id.toString()) : false;
+
+    const [expenses, settlements] = await Promise.all([
+      Expense.find({ groupId: group._id }),
+      Settlement.find({ groupId: group._id })
+    ]);
+
+    const summary = calculateGroupSummary(expenses, settlements, group);
+    const settledAmount = settlements
+      .filter((s) => s.status === 'completed')
+      .reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
+
+    const senderName = req.user?.name || 'SmartSplit Viewer';
+    const authoritativeCaption = buildOfficialWhatsAppCaption({
+      senderName,
+      groupId: group._id.toString(),
+      groupName: group.name,
+      reportId,
+      summary,
+      settledAmount,
+      note,
+      isGuest: !isMember
+    });
+
+    const result = await whatsappService.sendReportImage({
+      phoneNumber: String(phoneNumber),
+      countryCode: countryCode || '+91',
+      imageBase64,
+      caption: authoritativeCaption,
+      groupName: group.name,
+      reportId
+    });
+
+    return res.json({
+      success: true,
+      message: `Report image sent to ${result.recipient} on WhatsApp`,
+      recipient: result.recipient,
+      provider: result.provider,
+      messageId: result.messageId
+    });
+  } catch (error) {
+    console.error('Error sending public report on WhatsApp:', error);
+    const statusCode = error?.statusCode || 500;
+    return res.status(statusCode).json({
       success: false,
       code: error?.code || 'WHATSAPP_SEND_FAILED',
       message: error?.message || 'Failed to send report image on WhatsApp',

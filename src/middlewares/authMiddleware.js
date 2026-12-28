@@ -41,4 +41,36 @@ const protect = async (req, res, next) => {
   }
 };
 
-module.exports = { protect };
+/**
+ * Optional auth middleware: populates req.user when a valid token is present,
+ * otherwise lets the request continue anonymously (req.user = null).
+ * Useful for public/shared read-only report viewing where members get full access.
+ */
+const optionalProtect = async (req, res, next) => {
+  let token = req.cookies?.accessToken;
+
+  if (!token && req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
+    token = req.headers.authorization.split(' ')[1];
+  }
+
+  if (!token) {
+    req.user = null;
+    return next();
+  }
+
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    const user = await User.findById(decoded.id).select('-password');
+    if (user && !user.isDeleted && !user.isBlocked) {
+      req.user = user;
+    } else {
+      req.user = null;
+    }
+  } catch (err) {
+    req.user = null;
+  }
+
+  return next();
+};
+
+module.exports = { protect, optionalProtect };

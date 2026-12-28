@@ -13,14 +13,22 @@ const {
   getGroupPayments,
   sendGroupReportEmail,
   getWhatsAppStatus,
-  sendGroupReportWhatsApp
+  sendGroupReportWhatsApp,
+  searchReportByCode,
+  sendPublicReportEmail,
+  sendPublicReportWhatsApp
 } = require('../controllers/groupController');
-const { protect } = require('../middlewares/authMiddleware');
+const { protect, optionalProtect } = require('../middlewares/authMiddleware');
+
+// Public / shared read-only report lookup & sharing (members still get full info)
+router.get('/whatsapp-status', optionalProtect, getWhatsAppStatus);
+router.get('/search-report/:reportId', optionalProtect, searchReportByCode);
+router.post('/report/:reportId/send-email', optionalProtect, sendPublicReportEmail);
+router.post('/report/:reportId/send-whatsapp', optionalProtect, sendPublicReportWhatsApp);
 
 router.use(protect);
 
 router.get('/friends', getFriends);
-router.get('/whatsapp-status', getWhatsAppStatus);
 router.post('/', createGroup);
 router.get('/', getGroups);
 router.get('/:id', getGroupById);

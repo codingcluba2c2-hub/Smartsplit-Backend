@@ -35,6 +35,13 @@ const groupSchema = new mongoose.Schema({
     type: String,
     enum: ['Trip', 'Home', 'Office', 'Other'],
     default: 'Other'
+  },
+  reportId: {
+    type: String,
+    unique: true,
+    sparse: true,
+    trim: true,
+    index: true
   }
 }, {
   timestamps: true
