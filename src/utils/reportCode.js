@@ -1,4 +1,5 @@
 const Group = require('../models/Group');
+const TempTrip = require('../models/TempTrip');
 
 /**
  * Generate a random 6-digit numeric report code (100000 - 999999).
@@ -8,23 +9,25 @@ const randomSixDigitCode = () => {
 };
 
 /**
- * Generate a guaranteed-unique 6-digit report ID for a Group document.
+ * Generate a guaranteed-unique 6-digit report ID across BOTH Group and TempTrip collections.
  */
 const generateUniqueReportId = async () => {
-  const maxAttempts = 25;
+  const maxAttempts = 30;
   for (let i = 0; i < maxAttempts; i += 1) {
     const candidate = randomSixDigitCode();
-    const exists = await Group.exists({ reportId: candidate });
-    if (!exists) return candidate;
+    const [groupExists, tripExists] = await Promise.all([
+      Group.exists({ reportId: candidate }),
+      TempTrip.exists({ reportId: candidate })
+    ]);
+    if (!groupExists && !tripExists) return candidate;
   }
 
-  // Extremely unlikely fallback: derive 6 chars from timestamp + random
-  const fallback = `${Date.now().toString().slice(-4)}${Math.floor(10 + Math.random() * 90)}`;
-  return fallback;
+  // Extremely unlikely fallback: derive 6 digits from timestamp + random
+  return `${Date.now().toString().slice(-4)}${Math.floor(10 + Math.random() * 90)}`;
 };
 
 /**
- * Ensure a group document has a persistent 6-digit reportId.
+ * Ensure a Group document has a persistent 6-digit numeric reportId.
  * Lazily backfills legacy groups created before reportId existed.
  */
 const ensureGroupReportId = async (group) => {
@@ -39,7 +42,24 @@ const ensureGroupReportId = async (group) => {
   return newReportId;
 };
 
+/**
+ * Ensure a TempTrip document has a persistent 6-digit numeric reportId.
+ * Lazily upgrades legacy SST-YYYYMMDD-XXXX report IDs to the 6-digit format.
+ */
+const ensureTempTripReportId = async (trip) => {
+  if (!trip) return null;
+  if (trip.reportId && /^\d{4,6}$/.test(String(trip.reportId).trim())) {
+    return String(trip.reportId).trim();
+  }
+
+  const newReportId = await generateUniqueReportId();
+  await TempTrip.updateOne({ _id: trip._id }, { $set: { reportId: newReportId } });
+  trip.reportId = newReportId;
+  return newReportId;
+};
+
 module.exports = {
   generateUniqueReportId,
-  ensureGroupReportId
+  ensureGroupReportId,
+  ensureTempTripReportId
 };

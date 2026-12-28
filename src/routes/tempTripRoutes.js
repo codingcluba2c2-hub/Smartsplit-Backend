@@ -1,7 +1,11 @@
 const express = require('express');
 const router = express.Router();
 const tempTripController = require('../controllers/tempTripController');
-const { protect } = require('../middlewares/authMiddleware');
+const { protect, optionalProtect } = require('../middlewares/authMiddleware');
+
+// Public / shared read-only temp settlement report sharing routes
+router.post('/report/:reportId/send-email', optionalProtect, tempTripController.sendPublicTempReportEmail);
+router.post('/report/:reportId/send-whatsapp', optionalProtect, tempTripController.sendPublicTempReportWhatsApp);
 
 router.use(protect);
 

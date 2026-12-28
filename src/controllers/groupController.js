@@ -1,13 +1,37 @@
 const Group = require('../models/Group');
+const TempTrip = require('../models/TempTrip');
 const User = require('../models/User');
 const Expense = require('../models/Expense');
 const Settlement = require('../models/Settlement');
 const Chat = require('../models/Chat');
 const { calculateGroupSummary } = require('../services/balanceService');
+const { serializeTempTrip } = require('../services/tempTripService');
 const emailService = require('../services/emailService');
 const whatsappService = require('../services/whatsappService');
 const { isUserOnline } = require('../services/socketService');
-const { generateUniqueReportId, ensureGroupReportId } = require('../utils/reportCode');
+const { generateUniqueReportId, ensureGroupReportId, ensureTempTripReportId } = require('../utils/reportCode');
+
+const findTempTripByReportCode = async (rawCode) => {
+  const code = normalizeReportCode(rawCode);
+  if (!code) return null;
+
+  let trip = await TempTrip.findOne({ reportId: code }).populate('owner', 'name email avatar');
+  if (trip) return trip;
+
+  // Legacy SST-YYYYMMDD-XXXX fallback
+  const legacyMatch = code.match(/^SST-\d{8}-([A-F0-9]{4})$/i);
+  if (legacyMatch) {
+    const suffix = legacyMatch[1].toLowerCase();
+    const candidates = await TempTrip.find({}).select('_id').lean();
+    const matched = candidates.find((t) => t._id.toString().toLowerCase().endsWith(suffix));
+    if (matched) {
+      trip = await TempTrip.findById(matched._id).populate('owner', 'name email avatar');
+      if (trip) return trip;
+    }
+  }
+
+  return null;
+};
 
 const normalizeReportCode = (raw) => {
   return String(raw || '').trim().replace(/^#/, '').replace(/\s+/g, '').toUpperCase();
@@ -643,7 +667,7 @@ const buildOfficialWhatsAppCaption = ({ senderName, groupId, groupName, reportId
   const settled = Number(settledAmount || 0).toFixed(2);
   const pending = Number(summary?.totalOwed || 0).toFixed(2);
   const memberBalances = Array.isArray(summary?.memberBalances) ? summary.memberBalances : [];
-  const reportUrl = isGuest
+  const reportUrl = reportId
     ? `${resolvePublicAppUrl()}/report/${encodeURIComponent(reportId)}`
     : `${resolvePublicAppUrl()}/group/${groupId}`;
 
@@ -807,7 +831,40 @@ exports.searchReportByCode = async (req, res) => {
 
     const group = await findGroupByReportCode(code);
     if (!group) {
-      return res.status(404).json({ message: `No report found with Report ID "${code}".` });
+      // Fall back to searching Temp Settlement trips (TempTrip)
+      const tempTrip = await findTempTripByReportCode(code);
+      if (!tempTrip) {
+        return res.status(404).json({ message: `No report found with Report ID "${code}".` });
+      }
+
+      const reportId = await ensureTempTripReportId(tempTrip);
+      const isOwner = Boolean(req.user && tempTrip.owner?._id?.toString() === req.user._id.toString());
+      const serialized = serializeTempTrip(tempTrip);
+      serialized.reportId = reportId;
+
+      if (!isOwner) {
+        // Strip private contact info (phone, email) for non-owners/guests
+        serialized.members = (serialized.members || []).map((m) => ({
+          id: m.id,
+          name: m.name,
+          phone: '',
+          email: ''
+        }));
+        serialized.owner = serialized.owner
+          ? { _id: serialized.owner._id, name: serialized.owner.name || 'Organizer', avatar: serialized.owner.avatar || '' }
+          : null;
+      }
+
+      return res.json({
+        success: true,
+        reportType: 'temp',
+        reportId,
+        trip: serialized,
+        summary: serialized.summary,
+        isMember: isOwner,
+        isOwner,
+        readOnly: !isOwner
+      });
     }
 
     const reportId = await ensureGroupReportId(group);
@@ -845,6 +902,7 @@ exports.searchReportByCode = async (req, res) => {
 
     return res.json({
       success: true,
+      reportType: 'group',
       reportId,
       ...payload
     });

@@ -5,6 +5,84 @@ const AdminActivityLog = require('../models/AdminActivityLog');
 const emailService = require('../services/emailService');
 const whatsappService = require('../services/whatsappService');
 const { serializeTempTrip, calculateTempTripSummary } = require('../services/tempTripService');
+const { generateUniqueReportId, ensureTempTripReportId } = require('../utils/reportCode');
+
+const normalizeReportCode = (raw) =>
+  String(raw || '').trim().replace(/^#/, '').replace(/\s+/g, '').toUpperCase();
+
+const findTempTripByReportCode = async (rawCode) => {
+  const code = normalizeReportCode(rawCode);
+  if (!code) return null;
+
+  let trip = await TempTrip.findOne({ reportId: code }).populate('owner', 'name email avatar');
+  if (trip) return trip;
+
+  // Legacy SST-YYYYMMDD-XXXX fallback
+  const legacyMatch = code.match(/^SST-\d{8}-([A-F0-9]{4})$/i);
+  if (legacyMatch) {
+    const suffix = legacyMatch[1].toLowerCase();
+    const candidates = await TempTrip.find({}).select('_id').lean();
+    const matched = candidates.find((t) => t._id.toString().toLowerCase().endsWith(suffix));
+    if (matched) {
+      trip = await TempTrip.findById(matched._id).populate('owner', 'name email avatar');
+      if (trip) return trip;
+    }
+  }
+
+  return null;
+};
+
+const buildTempTripWhatsAppCaption = ({ trip, summary, senderName, reportId, note, isGuest = false }) => {
+  const memberNameById = (trip.members || []).reduce((acc, m) => {
+    acc[m.id] = m.name;
+    return acc;
+  }, {});
+  const rawAppUrl = (process.env.PUBLIC_APP_URL || '').trim().replace(/\/+$/, '');
+  const publicBase =
+    rawAppUrl && !rawAppUrl.includes('localhost') && !rawAppUrl.includes('127.0.0.1')
+      ? rawAppUrl
+      : 'https://smartsplitakhlaque.vercel.app';
+  const reportUrl = `${publicBase}/report/${encodeURIComponent(reportId)}`;
+
+  const lines = [
+    `*SmartSplit Enterprise — Temp Settlement Report*`,
+    `Sent By: ${senderName}${isGuest ? ' (Shared Viewer)' : ''}`,
+    `Trip: *${trip.name}*`,
+    `Report ID: *${reportId}*`,
+    `Total: ₹${summary.totalSpent.toFixed(2)} | Settled: ₹${summary.totalSettled.toFixed(2)} | Pending: ₹${summary.totalToSettle.toFixed(2)}`,
+    ''
+  ];
+  lines.push('*MEMBER NET BALANCES*');
+  summary.memberBalances.forEach((m) => {
+    const sign =
+      m.netBalance > 0.01
+        ? `+₹${m.netBalance.toFixed(2)} (To receive)`
+        : m.netBalance < -0.01
+          ? `-₹${Math.abs(m.netBalance).toFixed(2)} (To pay)`
+          : '₹0.00 (Settled)';
+    lines.push(`• ${m.name}: ${sign}`);
+  });
+  if (summary.settlements.length > 0) {
+    lines.push('', '*PENDING TRANSFERS*');
+    summary.settlements.forEach((s, i) => {
+      lines.push(`${i + 1}. ${s.fromName} → ${s.toName}: ₹${s.amount.toFixed(2)}`);
+    });
+  }
+  if ((trip.settlements || []).length > 0) {
+    lines.push('', '*RECORDED PAYMENTS*');
+    trip.settlements.slice(0, 5).forEach((s) => {
+      lines.push(
+        `✓ ${memberNameById[s.fromId] || 'Member'} paid ${memberNameById[s.toId] || 'Member'} ₹${Number(s.amount || 0).toFixed(2)} (${s.paymentMethod || 'UPI'})`
+      );
+    });
+  }
+  const cleanNote = String(note || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 250);
+  if (cleanNote) {
+    lines.push('', `Note: ${cleanNote}`);
+  }
+  lines.push('', `View Report Online: ${reportUrl}`);
+  return lines.join('\n');
+};
 
 const ALLOWED_STATUSES = ['active', 'settled', 'archived'];
 
@@ -114,6 +192,8 @@ exports.getMyTempTrips = async (req, res) => {
       .sort({ updatedAt: -1 })
       .lean();
 
+    await Promise.all(trips.map((trip) => ensureTempTripReportId(trip)));
+
     res.json({
       trips: trips.map(serializeTempTrip)
     });
@@ -139,6 +219,8 @@ exports.getTempTripById = async (req, res) => {
       return res.status(403).json({ message: 'Not authorized to view this trip' });
     }
 
+    await ensureTempTripReportId(trip);
+
     res.json({ trip: serializeTempTrip(trip) });
   } catch (err) {
     console.error('getTempTripById error:', err);
@@ -159,9 +241,12 @@ exports.createTempTrip = async (req, res) => {
     const description = String(req.body?.description || '').trim();
     const clientTripId = req.body?.clientTripId ? String(req.body.clientTripId).trim() : undefined;
 
+    const reportId = await generateUniqueReportId();
+
     const trip = new TempTrip({
       owner: req.user._id,
       clientTripId,
+      reportId,
       name,
       description,
       members,
@@ -210,9 +295,11 @@ exports.syncLocalTempTrips = async (req, res) => {
         }
       }
 
+      const reportId = await generateUniqueReportId();
       const trip = new TempTrip({
         owner: req.user._id,
         clientTripId: clientTripId || undefined,
+        reportId,
         name,
         description: String(raw?.description || '').trim(),
         status: ALLOWED_STATUSES.includes(raw?.status) ? raw.status : 'active',
@@ -224,6 +311,7 @@ exports.syncLocalTempTrips = async (req, res) => {
     }
 
     const trips = await TempTrip.find({ owner: req.user._id }).sort({ updatedAt: -1 }).lean();
+    await Promise.all(trips.map((trip) => ensureTempTripReportId(trip)));
     res.json({ imported, trips: trips.map(serializeTempTrip) });
   } catch (err) {
     console.error('syncLocalTempTrips error:', err);
@@ -506,12 +594,13 @@ exports.sendTempTripReportEmail = async (req, res) => {
       return res.status(403).json({ message: 'Not authorized to email this trip report' });
     }
 
+    const reportId = await ensureTempTripReportId(trip);
     const summary = calculateTempTripSummary(trip);
 
     await emailService.sendReportEmail({
       to: String(recipientEmail).trim(),
       groupName: trip.name,
-      reportId: trip.reportId,
+      reportId,
       subject: subject ? String(subject).trim() : `[SmartSplit] Temp Settlement Report - ${trip.name}`,
       note: note ? String(note).trim() : '',
       pdfBase64: pdfBase64 || null,
@@ -555,48 +644,24 @@ exports.sendTempTripReportWhatsApp = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Access denied' });
     }
 
+    const reportId = await ensureTempTripReportId(trip);
     const summary = calculateTempTripSummary(trip);
     const senderName = req.user?.name || trip.owner?.name || 'SmartSplit User';
-    const memberNameById = (trip.members || []).reduce((acc, m) => {
-      acc[m.id] = m.name;
-      return acc;
-    }, {});
-
-    const lines = [
-      `*SmartSplit Enterprise — Temp Settlement Report*`,
-      `Sent By: ${senderName}`,
-      `Trip: *${trip.name}* (${trip.reportId})`,
-      `Total: ₹${summary.totalSpent.toFixed(2)} | Settled: ₹${summary.totalSettled.toFixed(2)} | Pending: ₹${summary.totalToSettle.toFixed(2)}`,
-      ''
-    ];
-    lines.push('*MEMBER NET BALANCES*');
-    summary.memberBalances.forEach((m) => {
-      const sign = m.netBalance > 0.01 ? `+₹${m.netBalance.toFixed(2)} (To receive)` : m.netBalance < -0.01 ? `-₹${Math.abs(m.netBalance).toFixed(2)} (To pay)` : '₹0.00 (Settled)';
-      lines.push(`• ${m.name}: ${sign}`);
+    const caption = buildTempTripWhatsAppCaption({
+      trip,
+      summary,
+      senderName,
+      reportId,
+      note
     });
-    if (summary.settlements.length > 0) {
-      lines.push('', '*PENDING TRANSFERS*');
-      summary.settlements.forEach((s, i) => {
-        lines.push(`${i + 1}. ${s.fromName} → ${s.toName}: ₹${s.amount.toFixed(2)}`);
-      });
-    }
-    if ((trip.settlements || []).length > 0) {
-      lines.push('', '*RECORDED PAYMENTS*');
-      trip.settlements.slice(0, 5).forEach((s) => {
-        lines.push(`✓ ${memberNameById[s.fromId] || 'Member'} paid ${memberNameById[s.toId] || 'Member'} ₹${Number(s.amount || 0).toFixed(2)} (${s.paymentMethod || 'UPI'})`);
-      });
-    }
-    if (note && String(note).trim()) {
-      lines.push('', `Note: ${String(note).trim()}`);
-    }
 
     const result = await whatsappService.sendReportImage({
       phoneNumber: String(phoneNumber),
       countryCode: countryCode || '+91',
       imageBase64,
-      caption: lines.join('\n'),
+      caption,
       groupName: trip.name,
-      reportId: trip.reportId
+      reportId
     });
 
     res.json({
@@ -607,6 +672,102 @@ exports.sendTempTripReportWhatsApp = async (req, res) => {
   } catch (err) {
     console.error('sendTempTripReportWhatsApp error:', err);
     res.status(err.statusCode || 500).json({
+      success: false,
+      message: err.message || 'Failed to send WhatsApp report'
+    });
+  }
+};
+
+exports.sendPublicTempReportEmail = async (req, res) => {
+  try {
+    const code = normalizeReportCode(req.params.reportId);
+    const { recipientEmail, subject, note, pdfBase64 } = req.body || {};
+
+    if (!recipientEmail || !String(recipientEmail).trim().includes('@')) {
+      return res.status(400).json({ message: 'Please enter a valid recipient email address' });
+    }
+
+    const trip = await findTempTripByReportCode(code);
+    if (!trip) return res.status(404).json({ message: 'Temporary settlement report not found' });
+
+    const reportId = await ensureTempTripReportId(trip);
+    const summary = calculateTempTripSummary(trip);
+
+    await emailService.sendReportEmail({
+      to: String(recipientEmail).trim(),
+      groupName: trip.name,
+      reportId,
+      subject: subject ? String(subject).trim() : `[SmartSplit] Temp Settlement Report - ${trip.name}`,
+      note: note ? String(note).trim() : '',
+      pdfBase64: pdfBase64 || null,
+      senderName: req.user?.name || 'SmartSplit Shared Viewer',
+      summary: {
+        totalExpense: summary.totalSpent,
+        settledAmount: summary.totalSettled,
+        pendingDues: summary.totalToSettle,
+        totalMembers: summary.memberCount
+      }
+    });
+
+    return res.json({
+      success: true,
+      message: `Report #${reportId} emailed to ${String(recipientEmail).trim()}!`
+    });
+  } catch (err) {
+    console.error('sendPublicTempReportEmail error:', err);
+    return res.status(500).json({ message: err.message || 'Failed to send report email' });
+  }
+};
+
+exports.sendPublicTempReportWhatsApp = async (req, res) => {
+  try {
+    const code = normalizeReportCode(req.params.reportId);
+    const { phoneNumber, countryCode, note, imageBase64 } = req.body || {};
+
+    if (!phoneNumber || !String(phoneNumber).trim()) {
+      return res.status(400).json({ success: false, message: 'Recipient WhatsApp number is required' });
+    }
+    if (!imageBase64) {
+      return res.status(400).json({ success: false, message: 'Report image payload is required' });
+    }
+
+    const trip = await findTempTripByReportCode(code);
+    if (!trip) {
+      return res.status(404).json({ success: false, message: 'Temporary settlement report not found' });
+    }
+
+    const reportId = await ensureTempTripReportId(trip);
+    const isOwner = Boolean(req.user && trip.owner?._id?.toString() === req.user._id.toString());
+    const summary = calculateTempTripSummary(trip);
+    const senderName = req.user?.name || 'SmartSplit Viewer';
+    const caption = buildTempTripWhatsAppCaption({
+      trip,
+      summary,
+      senderName,
+      reportId,
+      note,
+      isGuest: !isOwner
+    });
+
+    const result = await whatsappService.sendReportImage({
+      phoneNumber: String(phoneNumber),
+      countryCode: countryCode || '+91',
+      imageBase64,
+      caption,
+      groupName: trip.name,
+      reportId
+    });
+
+    return res.json({
+      success: true,
+      message: `Report image sent to ${result.recipient} on WhatsApp`,
+      recipient: result.recipient,
+      provider: result.provider,
+      messageId: result.messageId
+    });
+  } catch (err) {
+    console.error('sendPublicTempReportWhatsApp error:', err);
+    return res.status(err.statusCode || 500).json({
       success: false,
       message: err.message || 'Failed to send WhatsApp report'
     });
@@ -676,6 +837,7 @@ exports.adminGetAllTempTrips = async (req, res) => {
       }
     }
 
+    await Promise.all(filteredDocs.map((trip) => ensureTempTripReportId(trip)));
     let serialized = filteredDocs.map(serializeTempTrip);
 
     if (sort === 'oldest') {
@@ -727,6 +889,8 @@ exports.adminGetTempTripById = async (req, res) => {
     if (!trip) {
       return res.status(404).json({ message: 'Temporary settlement not found' });
     }
+
+    await ensureTempTripReportId(trip);
 
     res.json({ trip: serializeTempTrip(trip) });
   } catch (err) {

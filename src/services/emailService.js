@@ -49,6 +49,15 @@ const sendReportEmail = async ({ to, groupName, reportId, subject, summary, note
     ? subject.trim()
     : `📊 Official Financial Report - ${groupName} [${reportId || 'STATEMENT'}]`;
 
+  const rawAppUrl = (process.env.PUBLIC_APP_URL || '').trim().replace(/\/+$/, '');
+  const publicBaseUrl =
+    rawAppUrl && !rawAppUrl.includes('localhost') && !rawAppUrl.includes('127.0.0.1')
+      ? rawAppUrl
+      : 'https://smartsplitakhlaque.vercel.app';
+  const publicReportUrl = reportId
+    ? `${publicBaseUrl}/report/${encodeURIComponent(reportId)}`
+    : publicBaseUrl;
+
   const mailOptions = {
     from: `"SmartSplit Enterprise" <${process.env.EMAIL_USER || 'no-reply@smartsplit.app'}>`,
     to: to,
@@ -105,8 +114,18 @@ const sendReportEmail = async ({ to, groupName, reportId, subject, summary, note
             </table>
           </div>
 
-          <div style="background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 10px; padding: 12px; font-size: 12px; color: #065f46; margin-bottom: 24px;">
+          <div style="background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 10px; padding: 12px; font-size: 12px; color: #065f46; margin-bottom: 20px;">
             &check; <strong>Verified Audit Document:</strong> The complete itemized PDF statement has been attached to this email.
+          </div>
+
+          <div style="text-align: center; margin-bottom: 24px;">
+            <a href="${publicReportUrl}" target="_blank" style="display: inline-block; background: #2563eb; color: #ffffff; text-decoration: none; font-weight: 800; font-size: 13px; padding: 12px 24px; border-radius: 10px;">
+              View Report Online (No Login) &rarr;
+            </a>
+            <p style="font-size: 11px; color: #64748b; margin: 8px 0 0;">
+              Report ID: <strong style="font-family: monospace; color: #0f172a;">${reportId || 'STATEMENT'}</strong> &bull;
+              <a href="${publicReportUrl}" style="color: #2563eb; word-break: break-all;">${publicReportUrl}</a>
+            </p>
           </div>
 
           <p style="font-size: 13px; color: #94a3b8; margin: 0;">

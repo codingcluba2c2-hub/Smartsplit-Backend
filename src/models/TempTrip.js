@@ -190,12 +190,4 @@ const tempTripSchema = new mongoose.Schema({
 tempTripSchema.index({ owner: 1, updatedAt: -1 });
 tempTripSchema.index({ name: 'text', 'members.name': 'text', reportId: 'text' });
 
-tempTripSchema.pre('save', function generateReportId() {
-  if (!this.reportId) {
-    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const hash = this._id.toString().slice(-4).toUpperCase();
-    this.reportId = `SST-${dateStr}-${hash}`;
-  }
-});
-
 module.exports = mongoose.model('TempTrip', tempTripSchema);
