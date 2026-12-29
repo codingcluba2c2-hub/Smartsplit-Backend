@@ -580,13 +580,13 @@ exports.getGroupPayments = async (req, res) => {
 exports.sendGroupReportEmail = async (req, res) => {
   try {
     const { id } = req.params;
-    const { recipientEmail, note, subject, pdfBase64, summary } = req.body;
+    const { recipientEmail, note, pdfBase64 } = req.body;
 
     if (!recipientEmail) {
       return res.status(400).json({ message: 'Recipient email is required' });
     }
 
-    const group = await Group.findById(id);
+    const group = await Group.findById(id).populate('members.user', 'name email');
     if (!group) {
       return res.status(404).json({ message: 'Group not found' });
     }
@@ -599,20 +599,39 @@ exports.sendGroupReportEmail = async (req, res) => {
       return res.status(403).json({ message: 'Access denied: not a group member' });
     }
 
+    const [expenses, settlements] = await Promise.all([
+      Expense.find({ groupId: id }),
+      Settlement.find({ groupId: id })
+    ]);
+    const serverSummary = calculateGroupSummary(expenses, settlements, group);
+    const settledAmount = settlements
+      .filter((s) => s.status === 'completed' || s.status === 'admin_approved')
+      .reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
+    const memberBalances = Array.isArray(serverSummary?.memberBalances) ? serverSummary.memberBalances : [];
+    const settlementTransfers = computeSettlementTransfers(memberBalances);
+
     const reportId = await ensureGroupReportId(group);
 
     await emailService.sendReportEmail({
-      to: recipientEmail,
+      to: String(recipientEmail).trim(),
       groupName: group.name,
       reportId,
-      subject: subject || '',
-      summary: summary || {},
-      note: note || '',
+      subject: '',
+      summary: {
+        totalExpense: serverSummary.totalExpense || 0,
+        settledAmount,
+        pendingDues: serverSummary.totalOwed || 0,
+        totalMembers: group.members.length,
+        memberBalances,
+        settlementTransfers
+      },
+      note: String(note || '').trim().slice(0, 300),
       pdfBase64: pdfBase64 || null,
-      senderName: req.user?.name || 'A group member'
+      senderName: req.user?.name || 'A group member',
+      reportLabel: 'Group Financial Report'
     });
 
-    res.json({ success: true, message: `Report successfully emailed to ${recipientEmail}` });
+    res.json({ success: true, message: `Report successfully emailed to ${String(recipientEmail).trim()}` });
   } catch (error) {
     console.error('Error sending report email:', error);
     res.status(500).json({ message: error.message || 'Failed to send report email' });
@@ -731,12 +750,18 @@ exports.getWhatsAppStatus = async (req, res) => {
       status.provider === 'baileys'
         ? Boolean(status.baileys?.connected)
         : Boolean(status.configured);
+    const gatewayState =
+      status.provider === 'baileys'
+        ? (status.baileys?.status || (isConnected ? 'connected' : 'disconnected'))
+        : (isConnected ? 'connected' : 'disconnected');
 
     res.json({
       success: true,
       configured: status.configured,
       provider: status.provider,
       connected: isConnected,
+      status: gatewayState,
+      hasSavedSession: Boolean(status.baileys?.hasSavedSession),
       isServerless: Boolean(status.baileys?.isServerless)
     });
   } catch (error) {
@@ -935,21 +960,26 @@ exports.sendPublicReportEmail = async (req, res) => {
     const settledAmount = settlements
       .filter((s) => s.status === 'completed' || s.status === 'admin_approved')
       .reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
+    const memberBalances = Array.isArray(serverSummary?.memberBalances) ? serverSummary.memberBalances : [];
+    const settlementTransfers = computeSettlementTransfers(memberBalances);
 
     await emailService.sendReportEmail({
       to: String(recipientEmail).trim(),
       groupName: group.name,
       reportId,
-      subject: subject || '',
+      subject: '',
       summary: {
         totalExpense: serverSummary.totalExpense ?? clientSummary?.totalExpense ?? 0,
         settledAmount,
         pendingDues: serverSummary.totalOwed ?? clientSummary?.pendingDues ?? 0,
-        totalMembers: group.members.length
+        totalMembers: group.members.length,
+        memberBalances,
+        settlementTransfers
       },
-      note: note || '',
+      note: String(note || '').trim().slice(0, 300),
       pdfBase64: pdfBase64 || null,
-      senderName: req.user?.name || 'SmartSplit Shared Viewer'
+      senderName: req.user?.name || 'SmartSplit Shared Viewer',
+      reportLabel: 'Group Financial Report'
     });
 
     return res.json({ success: true, message: `Report #${reportId} emailed to ${String(recipientEmail).trim()}` });

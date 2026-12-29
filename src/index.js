@@ -209,6 +209,10 @@ if (process.env.NODE_ENV !== 'production') {
       await aliasService.loadAliases();
       await greetingService.loadGreetings();
       await regexService.loadRules();
+
+      // Auto-restore linked WhatsApp (Baileys) session immediately on server boot
+      const { initBaileysIfSaved } = require('./services/baileysWhatsAppService');
+      initBaileysIfSaved();
       
     } catch (err) {
       console.error('Initial MongoDB connection or AI Service initialization failed:', err.message);

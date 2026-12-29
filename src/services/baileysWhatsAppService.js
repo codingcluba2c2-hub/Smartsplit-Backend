@@ -106,13 +106,18 @@ const extractPhoneFromJid = (jid = '') => {
 };
 
 const getLocalBaileysStatus = () => {
-  if (
+  const hasSaved = hasSavedCredentials();
+  const shouldAutoConnect =
     !isServerlessRuntime() &&
     !state.manualDisconnect &&
-    state.status === 'disconnected' &&
+    (state.status === 'disconnected' || state.status === 'error') &&
     !state.connectPromise &&
-    hasSavedCredentials()
-  ) {
+    !state.reconnectTimer &&
+    hasSaved;
+
+  if (shouldAutoConnect) {
+    // Flip to connecting immediately so callers never flash a false "offline" warning
+    state.status = 'connecting';
     connectBaileys({ waitForQrMs: 0 }).catch(() => {});
   }
 
@@ -122,10 +127,35 @@ const getLocalBaileysStatus = () => {
     qrDataUrl: state.status === 'qr_ready' ? state.qrDataUrl : null,
     connectedUser: state.connectedUser,
     lastError: state.lastError,
-    hasSavedSession: hasSavedCredentials(),
+    hasSavedSession: hasSaved,
     isServerless: isServerlessRuntime(),
     isRemoteBridge: false
   };
+};
+
+/**
+ * Eagerly restore an already-linked WhatsApp session when the server boots
+ * so the gateway is already online before the first user clicks WhatsApp.
+ */
+const initBaileysIfSaved = () => {
+  const bridge = getRemoteBridgeConfig();
+  if (bridge.enabled) {
+    callRemoteBridge('/status', { method: 'GET', timeoutMs: 20000 }).catch(() => {});
+    return;
+  }
+
+  if (isServerlessRuntime() || state.manualDisconnect || !hasSavedCredentials()) {
+    return;
+  }
+
+  if (state.status === 'connected' || state.connectPromise) {
+    return;
+  }
+
+  console.log('[Baileys] Saved WhatsApp session detected — auto-connecting...');
+  connectBaileys({ waitForQrMs: 0 }).catch((err) => {
+    console.warn('[Baileys] Startup auto-connect failed:', err.message);
+  });
 };
 
 const getBaileysStatus = async () => {
@@ -461,6 +491,7 @@ const sendImageViaBaileys = async ({ digits, buffer, mimeType = 'image/png', cap
 
 module.exports = {
   getBaileysStatus,
+  initBaileysIfSaved,
   connectBaileys,
   disconnectBaileys,
   sendImageViaBaileys

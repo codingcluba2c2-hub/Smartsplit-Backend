@@ -601,15 +601,22 @@ exports.sendTempTripReportEmail = async (req, res) => {
       to: String(recipientEmail).trim(),
       groupName: trip.name,
       reportId,
-      subject: subject ? String(subject).trim() : `[SmartSplit] Temp Settlement Report - ${trip.name}`,
-      note: note ? String(note).trim() : '',
+      subject: '',
+      note: note ? String(note).trim().slice(0, 300) : '',
       pdfBase64: pdfBase64 || null,
       senderName: req.user?.name || trip.owner?.name || 'SmartSplit User',
+      reportLabel: 'Temp Settlement Report',
       summary: {
         totalExpense: summary.totalSpent,
         settledAmount: summary.totalSettled,
         pendingDues: summary.totalToSettle,
-        totalMembers: summary.memberCount
+        totalMembers: summary.memberCount,
+        memberBalances: summary.memberBalances || [],
+        settlementTransfers: (summary.settlements || []).map((s) => ({
+          from: s.fromName,
+          to: s.toName,
+          amount: Number(s.amount || 0).toFixed(2)
+        }))
       }
     });
 
@@ -697,15 +704,22 @@ exports.sendPublicTempReportEmail = async (req, res) => {
       to: String(recipientEmail).trim(),
       groupName: trip.name,
       reportId,
-      subject: subject ? String(subject).trim() : `[SmartSplit] Temp Settlement Report - ${trip.name}`,
-      note: note ? String(note).trim() : '',
+      subject: '',
+      note: note ? String(note).trim().slice(0, 300) : '',
       pdfBase64: pdfBase64 || null,
       senderName: req.user?.name || 'SmartSplit Shared Viewer',
+      reportLabel: 'Temp Settlement Report',
       summary: {
         totalExpense: summary.totalSpent,
         settledAmount: summary.totalSettled,
         pendingDues: summary.totalToSettle,
-        totalMembers: summary.memberCount
+        totalMembers: summary.memberCount,
+        memberBalances: summary.memberBalances || [],
+        settlementTransfers: (summary.settlements || []).map((s) => ({
+          from: s.fromName,
+          to: s.toName,
+          amount: Number(s.amount || 0).toFixed(2)
+        }))
       }
     });
 
