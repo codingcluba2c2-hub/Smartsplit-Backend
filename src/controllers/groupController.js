@@ -762,7 +762,10 @@ exports.getWhatsAppStatus = async (req, res) => {
       connected: isConnected,
       status: gatewayState,
       hasSavedSession: Boolean(status.baileys?.hasSavedSession),
-      isServerless: Boolean(status.baileys?.isServerless)
+      wakingUp: Boolean(status.baileys?.wakingUp),
+      isRemoteBridge: Boolean(status.baileys?.isRemoteBridge),
+      isServerless: Boolean(status.baileys?.isServerless),
+      lastError: status.baileys?.lastError || null
     });
   } catch (error) {
     console.error('Error checking WhatsApp gateway status:', error);

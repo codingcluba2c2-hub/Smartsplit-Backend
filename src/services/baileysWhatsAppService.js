@@ -158,11 +158,32 @@ const initBaileysIfSaved = () => {
   });
 };
 
+const isTransientBridgeError = (err) => {
+  if (!err) return false;
+  if (err.code === 'BRIDGE_SECRET_MISSING') return false;
+  if (err.statusCode === 401 || err.statusCode === 403 || err.statusCode === 404) return false;
+  if (err.code === 'REMOTE_BRIDGE_TIMEOUT' || err.name === 'AbortError') return true;
+  if ([502, 503, 504, 429].includes(Number(err.statusCode))) return true;
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    msg.includes('timed out') ||
+    msg.includes('timeout') ||
+    msg.includes('waking up') ||
+    msg.includes('fetch failed') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('enotfound') ||
+    msg.includes('network')
+  );
+};
+
 const getBaileysStatus = async () => {
   const bridge = getRemoteBridgeConfig();
   if (bridge.enabled) {
     try {
-      const remote = await callRemoteBridge('/status', { method: 'GET', timeoutMs: 20000 });
+      // Keep below Vercel serverless timeout (~10s on Hobby) so Vercel never returns a raw 504
+      // while Render free-tier wakes from sleep.
+      const remote = await callRemoteBridge('/status', { method: 'GET', timeoutMs: 7500 });
       return {
         status: remote.status || 'disconnected',
         connected: Boolean(remote.connected),
@@ -170,11 +191,27 @@ const getBaileysStatus = async () => {
         connectedUser: remote.connectedUser || null,
         lastError: remote.lastError || null,
         hasSavedSession: Boolean(remote.hasSavedSession),
+        wakingUp: false,
         storageMode: remote.storageMode || 'remote',
         isServerless: false,
         isRemoteBridge: true
       };
     } catch (err) {
+      if (isTransientBridgeError(err)) {
+        // Render instance is almost certainly waking up from sleep; keep frontend polling cleanly
+        return {
+          status: 'connecting',
+          connected: false,
+          qrDataUrl: null,
+          connectedUser: null,
+          lastError: 'WhatsApp server is waking up. It will connect automatically in a few seconds.',
+          hasSavedSession: true,
+          wakingUp: true,
+          isServerless: false,
+          isRemoteBridge: true
+        };
+      }
+
       return {
         status: 'error',
         connected: false,
@@ -182,6 +219,7 @@ const getBaileysStatus = async () => {
         connectedUser: null,
         lastError: err.message || 'Could not reach remote WhatsApp bridge.',
         hasSavedSession: false,
+        wakingUp: false,
         isServerless: false,
         isRemoteBridge: true
       };
