@@ -105,12 +105,16 @@ const sendReportEmail = async ({
       : 'Group Report'
   );
 
-  // Member balances rows — mobile-proof 2-column layout (never clips Paid/Share/Net on 320px phones)
+  // Member balances rows — mobile-proof 2-column layout (never clips on 320px phones)
   const memberRowsHtml = memberBalances.length > 0
     ? memberBalances.map((m, idx) => {
         const name = escapeHtml(m.name || m.user?.name || 'Member');
-        const paid = Number(m.totalPaid || 0);
-        const share = Number(m.totalShare || 0);
+        const expensePaid = Number(m.totalPaid || 0);
+        const settledOut = Number(m.settlementPaid ?? m.settledPaid ?? 0);
+        const expenseShare = Number(m.totalShare || 0);
+        const settledIn = Number(m.settlementReceived ?? m.settledReceived ?? 0);
+        const paidAndSettled = (Math.round(expensePaid * 100) + Math.round(settledOut * 100)) / 100;
+        const shareAndRecd = (Math.round(expenseShare * 100) + Math.round(settledIn * 100)) / 100;
         const bal = Number(m.netBalance || 0);
         const bgRow = idx % 2 === 1 ? '#f8fafc' : '#ffffff';
         const badgeBg = bal > 0.005 ? '#dcfce7' : bal < -0.005 ? '#ffe4e6' : '#f1f5f9';
@@ -127,7 +131,7 @@ const sendReportEmail = async ({
             <td style="padding:11px 12px; vertical-align:middle; word-break:break-word;">
               <div style="font-size:13px; font-weight:700; color:#0f172a; line-height:1.3;">${name}</div>
               <div style="font-size:10.5px; color:#64748b; margin-top:3px; line-height:1.4; font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;">
-                Paid: <strong style="color:#334155;">₹${paid.toFixed(2)}</strong> &bull; Share: <strong style="color:#334155;">₹${share.toFixed(2)}</strong>
+                Paid &amp; Settled: <strong style="color:#334155;">₹${paidAndSettled.toFixed(2)}</strong> &bull; Share &amp; Recd: <strong style="color:#334155;">₹${shareAndRecd.toFixed(2)}</strong>
               </div>
             </td>
             <td style="padding:11px 12px; text-align:right; vertical-align:middle; white-space:nowrap; width:1%;">

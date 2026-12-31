@@ -605,7 +605,7 @@ exports.sendGroupReportEmail = async (req, res) => {
     ]);
     const serverSummary = calculateGroupSummary(expenses, settlements, group);
     const settledAmount = settlements
-      .filter((s) => s.status === 'completed' || s.status === 'admin_approved')
+      .filter((s) => s.status === 'completed')
       .reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
     const memberBalances = Array.isArray(serverSummary?.memberBalances) ? serverSummary.memberBalances : [];
     const settlementTransfers = computeSettlementTransfers(memberBalances);
@@ -961,7 +961,7 @@ exports.sendPublicReportEmail = async (req, res) => {
     ]);
     const serverSummary = calculateGroupSummary(expenses, settlements, group);
     const settledAmount = settlements
-      .filter((s) => s.status === 'completed' || s.status === 'admin_approved')
+      .filter((s) => s.status === 'completed')
       .reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
     const memberBalances = Array.isArray(serverSummary?.memberBalances) ? serverSummary.memberBalances : [];
     const settlementTransfers = computeSettlementTransfers(memberBalances);
